@@ -1,0 +1,75 @@
+name: RuANIMATOR candidate validation
+
+on:
+  push:
+    branches:
+      - validation/ruanimator-b6cf083-tests
+    paths:
+      - .github/workflows/ruanimator-validation.yml
+      - rustudio-candidate-b6cf0839696caa95a9d93e58602aff63d106a4fc.patch
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ruanimator-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  test-candidate:
+    name: Apply pinned patch and run targeted tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out validation payload
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Check out pinned upstream base
+        uses: actions/checkout@v5
+        with:
+          repository: rustudio-org/rustudio
+          ref: 3a2451053f0f9ad53fabc99cb82fa96d197a3f7f
+          path: candidate
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify base, patch hash, and apply patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          UPSTREAM=3a2451053f0f9ad53fabc99cb82fa96d197a3f7f
+          PATCH_SHA=69533102d5cac371bf832ac74df153a0cc23cbdb03e1206e7d59f574921bc7e9
+          PATCH="$GITHUB_WORKSPACE/rustudio-candidate-b6cf0839696caa95a9d93e58602aff63d106a4fc.patch"
+          test "$(git -C candidate rev-parse HEAD)" = "$UPSTREAM"
+          printf '%s  %s\n' "$PATCH_SHA" "$PATCH" | sha256sum --check
+          git -C candidate apply --check "$PATCH"
+          git -C candidate apply "$PATCH"
+          echo "Validated base: $(git -C candidate rev-parse HEAD)"
+          echo "Validated patch SHA-256: $PATCH_SHA"
+          echo "Applied candidate tree; no APK build steps are defined."
+
+      - name: Install Linux test dependencies
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libudev-dev
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: candidate -> target
+
+      - name: Test animation editor
+        working-directory: candidate
+        run: cargo test --locked -p rustudio --lib anim_editor::
+
+      - name: Test dock plugin registration
+        working-directory: candidate
+        run: cargo test --locked -p rustudio --lib plugin_host::tests::all_rust_builtin_suite_plugins_register_toggle_and_coordinate_with_choices
