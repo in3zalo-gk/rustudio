@@ -2,10 +2,6 @@ name: Android APK
 
 # Manual trigger only so private repo runs never burn Actions minutes on normal pushes.
 on:
-  push:
-    branches:
-      - validation/android-no-update-3aa5ef6
-
   workflow_dispatch:
     inputs:
       abi:
@@ -32,12 +28,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Apply RuANIMATOR integration patch
-        run: |
-          base64 -d wip/ruanimator-integration.patch.gz.b64 | gzip -d > /tmp/ruanimator.patch
-          git apply --check /tmp/ruanimator.patch
-          git apply /tmp/ruanimator.patch
-
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ inputs.abi == 'x86_64' && 'x86_64-linux-android' || (inputs.abi == 'armeabi-v7a' && 'armv7-linux-androideabi' || (inputs.abi == 'universal' && 'aarch64-linux-android,x86_64-linux-android' || 'aarch64-linux-android')) }}
@@ -62,7 +52,7 @@ jobs:
       - name: Build Android APK
         run: |
           chmod +x tools/android/build-apk.sh
-          case "${{ inputs.abi || 'arm64-v8a' }}" in
+          case "${{ inputs.abi }}" in
             armeabi-v7a) tools/android/build-apk.sh --arm32 ;;
             x86_64)      tools/android/build-apk.sh --x86_64 ;;
             universal)   tools/android/build-apk.sh --universal ;;
@@ -71,13 +61,13 @@ jobs:
 
       - name: Verify APK contents
         run: |
-          APK=$(ls target/android/rustudio-*-${{ inputs.abi || 'arm64-v8a' }}.apk | head -n 1)
+          APK=$(ls target/android/rustudio-*-${{ inputs.abi }}.apk | head -n 1)
           test -f "$APK"
           unzip -l "$APK" | grep -q 'classes.dex'
           unzip -l "$APK" | grep -q 'assets/resources/api-dump.json'
-          if [ "${{ inputs.abi || 'arm64-v8a' }}" = "x86_64" ]; then
+          if [ "${{ inputs.abi }}" = "x86_64" ]; then
             unzip -l "$APK" | grep -q 'lib/x86_64/librustudio_android.so'
-          elif [ "${{ inputs.abi || 'arm64-v8a' }}" = "armeabi-v7a" ]; then
+          elif [ "${{ inputs.abi }}" = "armeabi-v7a" ]; then
             unzip -l "$APK" | grep -q 'lib/armeabi-v7a/librustudio_android.so'
           else
             unzip -l "$APK" | grep -q 'lib/arm64-v8a/librustudio_android.so'
@@ -85,6 +75,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rustudio-android-${{ inputs.abi || 'arm64-v8a' }}
-          path: target/android/rustudio-*-${{ inputs.abi || 'arm64-v8a' }}.apk
+          name: rustudio-android-${{ inputs.abi }}
+          path: target/android/rustudio-*-${{ inputs.abi }}.apk
           retention-days: 14
