@@ -61,6 +61,12 @@ GUI measurements (top bar inset, text widths) were taken from Studio in
 an offline Studio; Place A' own notes on its uploads (Shared/GunMeshes, GrenadeArt)
 confirmed how Roblox places imported FBX meshes.
 
+## Adapted source code
+
+| Source | Adaptation | Licence |
+|---|---|---|
+| [RuANIMATOR r4 `anim_editor.rs`](https://github.com/GoyDevv/Rustudio-Android/blob/664f91174efbf2dfcb475ca4051718faa1a9a05c/src/anim_editor.rs) | `src/anim_editor/part_attacher.rs` adapts the Part Attacher workflow for Rustudio's independent native dock widget. The file retains this upstream attribution. | GPL-3.0-only, consistent with this repository's `Cargo.toml` and `LICENSE` |
+
 ## Bundled third-party art
 
 | What | Licence | Used for |
