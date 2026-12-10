@@ -30,6 +30,7 @@ pub const ANIM_TIMELINE_NO_SCROLL_RECT_KEY: &str = "anim_timeline_no_scroll_rect
 #[derive(Debug, Default)]
 pub struct PanelFrameResult {
     pub needs_rig_step: bool,
+    pub open_ru_animator: bool,
     pub menu_cmd: Option<MenuCommand>,
     pub dialog_outcome: DialogOutcome,
     pub focus_face_camera: bool,
@@ -271,6 +272,9 @@ pub fn show_animation_editor_panel(
                         fit_curve_view(state);
                     }
                 }
+            }
+            crate::anim_editor::ui_tracklist::TrackListAction::OpenRuAnimator => {
+                result.open_ru_animator = true;
             }
             crate::anim_editor::ui_tracklist::TrackListAction::ToggleIk => {
                 state.ik.show_tree = !state.ik.show_tree;

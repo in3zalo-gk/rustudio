@@ -379,6 +379,34 @@ pub(crate) fn animation_fingerprint(data: &AnimationData) -> u64 {
         tick.hash(&mut h);
         name.hash(&mut h);
     }
+    data.part_tracks.len().hash(&mut h);
+    for track in &data.part_tracks {
+        track.target.hash(&mut h);
+        track.keyframes.len().hash(&mut h);
+        for key in &track.keyframes {
+            key.tick.hash(&mut h);
+            if let Some(size) = key.size {
+                1u8.hash(&mut h);
+                for value in size.to_array() {
+                    hash_f32(&mut h, value);
+                }
+            } else {
+                0u8.hash(&mut h);
+            }
+            key.transparency.is_some().hash(&mut h);
+            if let Some(value) = key.transparency {
+                hash_f32(&mut h, value);
+            }
+            key.color.is_some().hash(&mut h);
+            if let Some(color) = key.color {
+                for value in color {
+                    hash_f32(&mut h, value);
+                }
+            }
+            std::mem::discriminant(&key.easing_style).hash(&mut h);
+            std::mem::discriminant(&key.easing_direction).hash(&mut h);
+        }
+    }
     h.finish()
 }
 
@@ -523,8 +551,8 @@ impl AnimationEditorPlugin {
         if self.state.rig_cache.root_ref == Some(model) && self.state.active {
             return;
         }
-        if self.state.rig_cache.root_ref.is_some() {
-            self.release(doc);
+        if self.state.rig_cache.root_ref.is_some() && !self.release(doc) {
+            return;
         }
 
         let issues = rig::validate_rig(doc, model);
@@ -688,10 +716,15 @@ impl AnimationEditorPlugin {
     }
 
     /// Detaches the Animation Editor from the active rig: autosaves
-    /// `"Automatic Save"` when dirty, restores rest poses, and clears active state.
-    pub fn release(&mut self, doc: &mut Document) {
-        if self.state.is_dirty {
-            let _ = self.write_autosave(doc, now_secs());
+    /// "Automatic Save" when dirty, restores rest poses, and clears active state.
+    /// Returns false and preserves the current editor state if autosaving fails.
+    pub fn release(&mut self, doc: &mut Document) -> bool {
+        if self.state.is_dirty && !self.write_autosave(doc, now_secs()) {
+            self.state.toast.show_notice(
+                "Autosave failed; unsaved animation kept in the editor",
+                TOAST_STAMP_SENTINEL,
+            );
+            return false;
         }
         if self.state.rig_cache.root_ref.is_some() {
             rig::reset_rig_pose(doc, &self.state.rig_cache);
@@ -711,6 +744,7 @@ impl AnimationEditorPlugin {
         self.reset_autosave_tracking();
         self.last_clip_list_tree_rev = None;
         history::clear_history(&mut self.state);
+        true
     }
 
     /// Attaches or switches to a rig whenever the place selection changes
@@ -780,16 +814,14 @@ impl AnimationEditorPlugin {
 
     /// Steps the attached rig in the `Document` to the current `playhead`.
     pub fn step_rig(&mut self, doc: &mut Document) {
-        if self.state.rig_cache.root_ref.is_none() {
-            return;
-        }
         if let Some(data) = self.state.animation_data.as_ref() {
-            rig::step_rig_animation(
-                doc,
-                &self.state.rig_cache,
-                data,
-                self.state.playback.playhead,
-            );
+            let tick = self.state.playback.playhead;
+            if self.state.rig_cache.root_ref.is_some() {
+                rig::step_rig_animation(doc, &self.state.rig_cache, data, tick);
+            }
+            // Part-property preview remains disabled until all lifecycle paths
+            // safely restore the original document properties. Track persistence
+            // and editing are not implemented yet.
         }
     }
 
@@ -1187,27 +1219,29 @@ impl NativePlugin for AnimationEditorPlugin {
 
     fn on_unload(&mut self, ctx: &mut NativeHostCtx<'_>) {
         if self.state.active || self.state.rig_cache.root_ref.is_some() {
-            self.release(ctx.doc);
+            let _ = self.release(ctx.doc);
         }
     }
 
     fn on_place_changed(&mut self, ctx: &mut NativeHostCtx<'_>) {
-        if self.state.active || self.state.rig_cache.root_ref.is_some() {
-            self.release(ctx.doc);
+        if (self.state.active || self.state.rig_cache.root_ref.is_some()) && !self.release(ctx.doc) {
+            return;
         }
         self.state.last_synced_selection.clear();
     }
 
     fn on_widget_close(&mut self, ctx: &mut NativeHostCtx<'_>) {
-        if self.state.active {
-            self.release(ctx.doc);
+        if self.state.active && !self.release(ctx.doc) {
+            return;
         }
         self.state.last_synced_selection.clear();
     }
 
     fn tick(&mut self, ctx: &mut NativeHostCtx<'_>, widget_open: bool) {
         self.poll_publish_msgs(ctx);
-        if self.state.active && !widget_open {
+        // on_widget_close attempts one autosave. If it fails, retain the live
+        // editor state without retrying every tick or clearing the dirty clip.
+        if self.state.active && !widget_open && !self.state.is_dirty {
             self.release(ctx.doc);
         }
         self.sync_selection(ctx, widget_open);
@@ -1230,6 +1264,12 @@ impl NativePlugin for AnimationEditorPlugin {
 
         let dt = ui.ctx().input(|i| i.stable_dt).min(0.1);
         let res = ui_main::show_animation_editor_panel(ui, &mut self.state, ctx.is_playing, dt);
+        if res.open_ru_animator {
+            ctx.requests.push(NativePluginRequest::SetNativeWidgetOpen {
+                native_id: crate::anim_editor::ruanimator_host::PLUGIN_ID,
+                open: true,
+            });
+        }
 
         let clip_popup_is_open =
             self.state.menus.show_clip_selector || self.state.menus.show_clip_menu;

@@ -1013,7 +1013,7 @@ fn curve_editor_promote_convert_tangent_split_serialize_reduce_undo_roundtrip() 
     // 5. to_curve_animation -> from_curve_animation round-trip
     let ws = doc.workspace().unwrap();
     let pre_ser = state.animation_data.clone().unwrap();
-    let ca_ref = serialization::to_curve_animation(&mut doc, ws, &pre_ser, None);
+    let ca_ref = serialization::to_curve_animation(&mut doc, ws, &pre_ser, None).unwrap();
     let roundtripped = serialization::from_curve_animation(&doc, ca_ref, 30)
         .expect("from_curve_animation should succeed");
     assert!(roundtripped.is_channel_animation());
@@ -1312,7 +1312,7 @@ fn studio_parity_generate_and_eval() {
         }
     }
     kf_data.set_end_tick();
-    let _kf_seq_ref = serialization::to_keyframe_sequence(&mut doc, ss_ref, &kf_data, Some(&rig_cache));
+    let _kf_seq_ref = serialization::to_keyframe_sequence(&mut doc, ss_ref, &kf_data, Some(&rig_cache)).unwrap();
 
     // ------------------------------------------------------------------------
     // 2. CurveAnimation covering Vector3Curve, EulerRotationCurve (XYZ/YXZ/ZYX),
@@ -1675,7 +1675,7 @@ fn studio_parity_generate_and_eval() {
         }
     }
     curve_data.set_end_tick();
-    let _curve_anim_ref = serialization::to_curve_animation(&mut doc, ss_ref, &curve_data, Some(&rig_cache));
+    let _curve_anim_ref = serialization::to_curve_animation(&mut doc, ss_ref, &curve_data, Some(&rig_cache)).unwrap();
 
     // Write .rbxl via rbx_binary
     let rbxl_path = out_path.join("anim_parity.rbxl");
@@ -1919,7 +1919,7 @@ fn curve_animation_decodes_shared_string_values_and_times() {
     let mut data = state.animation_data.unwrap();
     data.set_end_tick();
 
-    let ca_ref = serialization::to_curve_animation(&mut doc, ws, &data, Some(&cache));
+    let ca_ref = serialization::to_curve_animation(&mut doc, ws, &data, Some(&cache)).unwrap();
 
     // Convert all FloatCurve / RotationCurve `ValuesAndTimes` props to Variant::SharedString
     // (as Team Create replication can deliver them).
@@ -1978,7 +1978,7 @@ fn anim_editor_sync_selection_switches_rigs_and_loads_latest_clip() {
     );
     let cache_a = rig::build_rig_cache(&doc_a, rig_a);
     let clip_a = AnimationData::new_rig_animation("RigA_Clip");
-    let clip_a_ref = serialization::to_keyframe_sequence(&mut doc_a, entry_a, &clip_a, Some(&cache_a));
+    let clip_a_ref = serialization::to_keyframe_sequence(&mut doc_a, entry_a, &clip_a, Some(&cache_a)).unwrap();
     doc_a.set_prop_live(
         clip_a_ref,
         rbx_dom_weak::ustr("Tags"),
@@ -1996,7 +1996,7 @@ fn anim_editor_sync_selection_switches_rigs_and_loads_latest_clip() {
     let cache_b = rig::build_rig_cache(&doc_a, rig_b);
     let clip_b_old = AnimationData::new_rig_animation("RigB_Old");
     let clip_b_old_ref =
-        serialization::to_keyframe_sequence(&mut doc_a, entry_b, &clip_b_old, Some(&cache_b));
+        serialization::to_keyframe_sequence(&mut doc_a, entry_b, &clip_b_old, Some(&cache_b)).unwrap();
     doc_a.set_prop_live(
         clip_b_old_ref,
         rbx_dom_weak::ustr("Tags"),
@@ -2004,7 +2004,7 @@ fn anim_editor_sync_selection_switches_rigs_and_loads_latest_clip() {
     );
     let clip_b_new = AnimationData::new_rig_animation("RigB_Latest");
     let clip_b_new_ref =
-        serialization::to_keyframe_sequence(&mut doc_a, entry_b, &clip_b_new, Some(&cache_b));
+        serialization::to_keyframe_sequence(&mut doc_a, entry_b, &clip_b_new, Some(&cache_b)).unwrap();
     doc_a.set_prop_live(
         clip_b_new_ref,
         rbx_dom_weak::ustr("Tags"),

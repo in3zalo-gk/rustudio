@@ -26,6 +26,7 @@ pub enum TrackListAction {
     TrackListChanged,
     OpenAddEventAtPlayhead,
     ToggleEditorMode(EditorMode),
+    OpenRuAnimator,
     ToggleIk,
     ToggleFaceControls,
 }
@@ -368,6 +369,24 @@ pub fn show_mode_toolbar(
 
     // Right-aligned visualization toggles: Bones + Grid (fit full or short labels cleanly)
     let right_margin = if compact { 3.0 } else { 6.0 };
+    let ru_animator_w = if compact { 24.0 } else { 42.0 };
+    let ru_animator_gap = if compact { 2.0 } else { 4.0 };
+    let min_visual_w = if compact { 42.0 } else { 84.0 };
+    let room_right = rect.max.x - right_margin - x - 2.0;
+    if room_right >= ru_animator_w + ru_animator_gap + min_visual_w {
+        let ru_animator_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(ru_animator_w, btn_h));
+        if draw_toolbar_pill(
+            ui,
+            ru_animator_rect,
+            if compact { "R4" } else { "RuA" },
+            false,
+            theme,
+            "Open dedicated RuANIMATOR panel",
+        ) {
+            action = TrackListAction::OpenRuAnimator;
+        }
+        x = ru_animator_rect.max.x + ru_animator_gap;
+    }
     let gap = if compact { 2.0 } else { 4.0 };
     let avail_right = rect.max.x - right_margin - x - 2.0;
     let (bone_w, grid_w, bone_lbl, grid_lbl) = if !compact {
