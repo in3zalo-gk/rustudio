@@ -1,5 +1,7 @@
 name: RuAnimator WIP check
-on: workflow_dispatch
+on:
+  push:
+    branches: ["wip/ruanimator-r4-port"]
 permissions:
   contents: read
 jobs:
