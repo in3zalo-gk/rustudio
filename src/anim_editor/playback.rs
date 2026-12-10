@@ -7,7 +7,20 @@ use crate::anim_editor::constants::{
     MAX_PLAYBACK_SPEED, MIN_PLAYBACK_SPEED, TICK_FREQUENCY,
 };
 use crate::anim_editor::model::{clamp_tick, nearest_tick, tick_to_seconds, Tick};
+use rustudio_core::doc::Document;
+
+use crate::anim_editor::part_tracks::{PartPropertyPreview, PartPropertyTrack};
 use crate::anim_editor::state::{EditorState, PlayState, TimelineUnit};
+
+/// Updates part-property preview and restores the baseline if no clip is active.
+pub fn sync_part_track_preview(
+    doc: &mut Document,
+    preview: &mut PartPropertyPreview,
+    tracks: Option<&[PartPropertyTrack]>,
+    tick: Tick,
+) {
+    preview.apply(doc, tracks.unwrap_or_default(), tick);
+}
 
 /// Advances playback by `dt` seconds.
 ///
