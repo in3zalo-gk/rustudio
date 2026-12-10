@@ -1,13 +1,12 @@
-//! Separate dock widget for the r4 RuANIMATOR surface.
+//! Separate dock widget hosting an independent RuANIMATOR r4 Part Attacher.
 //!
-//! This deliberately does not reuse or replace the upstream clip editor's
-//! `clip_editor` capability or placement. The r4 property-track evaluator is
-//! present in `part_tracks`; its editing, timeline, undo and persistence wiring
-//! is still incomplete and is called out in this panel rather than implied.
+//! This utility does not redirect to or replace the native Animation Editor.
 
 use std::any::Any;
 
 use egui::Ui;
+
+use crate::anim_editor::part_attacher::PartAttacher;
 
 use crate::plugin_host::native::{
     NativeHostCtx, NativePlugin, NativePluginEntry, NativePluginMeta, NativeWidgetSpec,
@@ -20,7 +19,7 @@ pub const PLACEMENT_KEY: &str = "ru_animator";
 const META: NativePluginMeta = NativePluginMeta {
     id: PLUGIN_ID,
     display_name: "RuANIMATOR",
-    description: "Dedicated r4 RuANIMATOR dock surface; separate from Animation Editor",
+    description: "Independent r4 Part Attacher for selected BaseParts; separate from Animation Editor",
     builtin_tool: None,
     capability: Some(CAPABILITY),
     widget: Some(NativeWidgetSpec {
@@ -34,7 +33,9 @@ const META: NativePluginMeta = NativePluginMeta {
 };
 
 #[derive(Default)]
-pub struct RuAnimatorPlugin;
+pub struct RuAnimatorPlugin {
+    part_attacher: PartAttacher,
+}
 
 pub fn plugin_entry() -> NativePluginEntry {
     NativePluginEntry {
@@ -61,12 +62,8 @@ impl NativePlugin for RuAnimatorPlugin {
     }
 
     fn render_widget(&mut self, ui: &mut Ui, ctx: &mut NativeHostCtx<'_>) {
-        ui.heading("RuANIMATOR");
-        ui.label("A superfície de edição usa o estado compartilhado do Animation Editor.");
-        ui.separator();
         ui.label(format!("Documento: {}", ctx.doc.title));
-        ui.add_space(8.0);
-        ui.label("O editor Animation Editor não está carregado; habilite-o para acessar timeline e edição.");
+        self.part_attacher.render(ui, ctx.doc, ctx.is_playing);
     }
 }
 
