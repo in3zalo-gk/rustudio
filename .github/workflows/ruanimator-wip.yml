@@ -2,6 +2,7 @@ name: RuAnimator WIP check
 on:
   push:
     branches: ["wip/ruanimator-r4-port"]
+    paths: ["wip/**"]
 permissions:
   contents: read
 jobs:

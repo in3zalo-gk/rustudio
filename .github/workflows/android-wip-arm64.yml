@@ -1,0 +1,80 @@
+name: Rustudio experimental ARM64 APK
+
+on:
+  push:
+    branches: ["wip/ruanimator-r4-port"]
+    paths: [".github/workflows/android-wip-arm64.yml"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  android-build:
+    timeout-minutes: 90
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Apply isolated animation prototype
+        run: cat wip/ruanimator-r4.patch.gz.b64.* | base64 -d | gzip -d | git apply --verbose
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android NDK 27 & SDK 35
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018"
+
+      - name: Build Android APK
+        run: |
+          chmod +x tools/android/build-apk.sh
+          case "arm64-v8a" in
+            armeabi-v7a) tools/android/build-apk.sh --arm32 ;;
+            x86_64)      tools/android/build-apk.sh --x86_64 ;;
+            universal)   tools/android/build-apk.sh --universal ;;
+            *)           tools/android/build-apk.sh --arm64 ;;
+          esac
+
+      - name: Verify APK contents
+        run: |
+          APK=$(ls target/android/rustudio-*-arm64-v8a.apk | head -n 1)
+          test -f "$APK"
+          unzip -l "$APK" | grep -q 'classes.dex'
+          unzip -l "$APK" | grep -q 'assets/resources/api-dump.json'
+          if [ "arm64-v8a" = "x86_64" ]; then
+            unzip -l "$APK" | grep -q 'lib/x86_64/librustudio_android.so'
+          elif [ "arm64-v8a" = "armeabi-v7a" ]; then
+            unzip -l "$APK" | grep -q 'lib/armeabi-v7a/librustudio_android.so'
+          else
+            unzip -l "$APK" | grep -q 'lib/arm64-v8a/librustudio_android.so'
+          fi
+
+      - name: Record APK signature and size
+        run: |
+          APK=$(ls target/android/rustudio-*-arm64-v8a.apk | head -n 1)
+          stat -c 'APK bytes: %s' "$APK"
+          sha256sum "$APK"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$APK"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-arm64-experimental-not-validated
+          path: target/android/rustudio-*-arm64-v8a.apk
+          retention-days: 14
