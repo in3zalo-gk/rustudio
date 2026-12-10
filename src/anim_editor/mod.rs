@@ -10,7 +10,6 @@ pub mod host;
 pub mod ik;
 pub mod model;
 pub mod ops;
-pub mod part_tracks;
 pub mod playback;
 pub mod publish;
 pub mod reduction;
