@@ -2592,7 +2592,9 @@ impl Editor {
             .map(|i| i.name.clone())
             .filter(|n| !n.trim().is_empty())
             .unwrap_or_else(|| kind.label().to_string());
-        match crate::save_to_roblox::encode_selection_for_upload(&self.game.doc, &sel, kind) {
+        match self.with_restored_anim_pose(|ed| {
+            crate::save_to_roblox::encode_selection_for_upload(&ed.game.doc, &sel, kind)
+        }) {
             Ok((bytes, stripped)) => {
                 if stripped > 0 {
                     log::info!(
