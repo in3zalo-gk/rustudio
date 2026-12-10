@@ -369,8 +369,18 @@ impl Editor {
         let is_playing = self.game.is_playing();
         let play_side = self.native_play_side_label();
         let interactive = self.harness.plain();
+        let ru_animator_open = self
+            .plugins
+            .native()
+            .find(crate::anim_editor::ruanimator_host::PLUGIN_ID)
+            .is_some_and(|hosted| hosted.widget_open);
         for hosted in self.plugins.native_mut().loaded_mut() {
             let mut r = Vec::new();
+            let widget_open = if hosted.meta.id == crate::anim_editor::host::PLUGIN_ID {
+                hosted.widget_open || ru_animator_open
+            } else {
+                hosted.widget_open
+            };
             let mut ctx = NativeHostCtx {
                 doc: &mut self.game.doc,
                 cam: &mut self.game.cam,
@@ -379,15 +389,15 @@ impl Editor {
                 interactive,
                 requests: &mut r,
             };
-            if hosted.widget_open != hosted.last_notified_open {
-                hosted.last_notified_open = hosted.widget_open;
-                if hosted.widget_open {
+            if widget_open != hosted.last_notified_open {
+                hosted.last_notified_open = widget_open;
+                if widget_open {
                     hosted.plugin.on_widget_open(&mut ctx);
                 } else {
                     hosted.plugin.on_widget_close(&mut ctx);
                 }
             }
-            hosted.plugin.tick(&mut ctx, hosted.widget_open);
+            hosted.plugin.tick(&mut ctx, widget_open);
             if !r.is_empty() {
                 all_reqs.push((hosted.meta.id.to_string(), r));
             }
@@ -426,6 +436,7 @@ impl Editor {
     /// the current animation frame so editing continues uninterrupted.
     pub(crate) fn with_restored_anim_pose<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let mut had_active_rig = false;
+        let mut part_preview_suspension = None;
         if let Some(hosted) = self
             .plugins
             .native_mut()
@@ -436,6 +447,10 @@ impl Editor {
                 .as_any_mut()
                 .downcast_mut::<crate::anim_editor::host::AnimationEditorPlugin>()
             {
+                part_preview_suspension = Some(
+                    p.part_property_preview
+                        .suspend_for_serialization(&mut self.game.doc),
+                );
                 if p.state.active && p.state.rig_cache.root_ref.is_some() {
                     crate::anim_editor::rig::reset_rig_pose(&mut self.game.doc, &p.state.rig_cache);
                     had_active_rig = true;
@@ -455,10 +470,23 @@ impl Editor {
                     .downcast_mut::<crate::anim_editor::host::AnimationEditorPlugin>()
                 {
                     if p.state.active && p.state.rig_cache.root_ref.is_some() {
-                        p.step_rig(&mut self.game.doc);
+                        if let Some(data) = p.state.animation_data.as_ref() {
+                            crate::anim_editor::rig::step_rig_animation(
+                                &mut self.game.doc,
+                                &p.state.rig_cache,
+                                data,
+                                p.state.playback.playhead,
+                            );
+                        }
                     }
                 }
             }
+        }
+        if let Some(suspension) = part_preview_suspension {
+            crate::anim_editor::part_tracks::PartPropertyPreview::resume_after_serialization(
+                &mut self.game.doc,
+                suspension,
+            );
         }
         out
     }
@@ -469,7 +497,16 @@ impl Editor {
         let is_playing = self.game.is_playing();
         let play_side = self.native_play_side_label();
         let interactive = self.harness.plain();
-        if let Some(hosted) = self.plugins.native_mut().find_mut(native_id) {
+        // RuANIMATOR is a dedicated dock placement, but its editing surface is
+        // the upstream Animation Editor itself. Render that plugin against its
+        // existing state instead of creating a second editor or a fake timeline.
+        // This keeps clips, selection, undo, playback and serialization shared.
+        let render_id = if native_id == crate::anim_editor::ruanimator_host::PLUGIN_ID {
+            crate::anim_editor::host::PLUGIN_ID
+        } else {
+            native_id
+        };
+        if let Some(hosted) = self.plugins.native_mut().find_mut(render_id) {
             let mut ctx = NativeHostCtx {
                 doc: &mut self.game.doc,
                 cam: &mut self.game.cam,
@@ -479,8 +516,21 @@ impl Editor {
                 requests: &mut reqs,
             };
             hosted.plugin.render_widget(ui, &mut ctx);
+        } else if render_id != native_id {
+            // Keep a useful explanation if the built-in editor was disabled.
+            if let Some(hosted) = self.plugins.native_mut().find_mut(native_id) {
+                let mut ctx = NativeHostCtx {
+                    doc: &mut self.game.doc,
+                    cam: &mut self.game.cam,
+                    is_playing,
+                    play_side,
+                    interactive,
+                    requests: &mut reqs,
+                };
+                hosted.plugin.render_widget(ui, &mut ctx);
+            }
         }
-        self.apply_native_plugin_requests(Some(native_id), reqs);
+        self.apply_native_plugin_requests(Some(render_id), reqs);
     }
 
     /// Routes a completed file dialog back to the modular native plugin that
