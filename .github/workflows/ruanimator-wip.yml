@@ -22,3 +22,5 @@ jobs:
       - name: Test animation editor
         run: |
           cargo test --locked -p rustudio --lib anim_editor::
+      - name: Test RuANIMATOR dock registration
+        run: cargo test --locked -p rustudio --lib plugin_host::tests::all_rust_builtin_suite_plugins_register_toggle_and_coordinate_with_choices

@@ -1,4 +1,4 @@
 RuANIMATOR isolated patch bundle
-Blocks: ruanimator-r4.patch.gz.b64.00 through .07
-Patch SHA-256: c2f613d5bcc18814f1959e57fd534f96936812a61b73ec9858034381940044c3
-Base64 SHA-256: 53d4794f5746d92e64a4be669e0e3ba16784d17e9b893e5ad54f4f96b803ae49
+Blocks: ruanimator-r4.patch.gz.b64.00 through .08
+Patch SHA-256: 244f7b1593e0d1bf7f101b5184ccf74472153d2789cabd91f0f2395b090735f6
+Base64 SHA-256: d61a2449b0b81974a96f71a43066b988b00d1d70fa1a5e33ca4a236472fab784
