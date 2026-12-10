@@ -2,6 +2,10 @@ name: Android APK
 
 # Manual trigger only so private repo runs never burn Actions minutes on normal pushes.
 on:
+  push:
+    branches:
+      - validation/android-no-update-3aa5ef6
+
   workflow_dispatch:
     inputs:
       abi:
@@ -52,7 +56,7 @@ jobs:
       - name: Build Android APK
         run: |
           chmod +x tools/android/build-apk.sh
-          case "${{ inputs.abi }}" in
+          case "${{ inputs.abi || 'arm64-v8a' }}" in
             armeabi-v7a) tools/android/build-apk.sh --arm32 ;;
             x86_64)      tools/android/build-apk.sh --x86_64 ;;
             universal)   tools/android/build-apk.sh --universal ;;
@@ -61,13 +65,13 @@ jobs:
 
       - name: Verify APK contents
         run: |
-          APK=$(ls target/android/rustudio-*-${{ inputs.abi }}.apk | head -n 1)
+          APK=$(ls target/android/rustudio-*-${{ inputs.abi || 'arm64-v8a' }}.apk | head -n 1)
           test -f "$APK"
           unzip -l "$APK" | grep -q 'classes.dex'
           unzip -l "$APK" | grep -q 'assets/resources/api-dump.json'
-          if [ "${{ inputs.abi }}" = "x86_64" ]; then
+          if [ "${{ inputs.abi || 'arm64-v8a' }}" = "x86_64" ]; then
             unzip -l "$APK" | grep -q 'lib/x86_64/librustudio_android.so'
-          elif [ "${{ inputs.abi }}" = "armeabi-v7a" ]; then
+          elif [ "${{ inputs.abi || 'arm64-v8a' }}" = "armeabi-v7a" ]; then
             unzip -l "$APK" | grep -q 'lib/armeabi-v7a/librustudio_android.so'
           else
             unzip -l "$APK" | grep -q 'lib/arm64-v8a/librustudio_android.so'
@@ -75,6 +79,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rustudio-android-${{ inputs.abi }}
-          path: target/android/rustudio-*-${{ inputs.abi }}.apk
+          name: rustudio-android-${{ inputs.abi || 'arm64-v8a' }}
+          path: target/android/rustudio-*-${{ inputs.abi || 'arm64-v8a' }}.apk
           retention-days: 14
