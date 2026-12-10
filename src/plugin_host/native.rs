@@ -80,6 +80,8 @@ pub enum NativePluginRequest {
         save: bool,
     },
     SetWidgetOpen(bool),
+    /// Opens or closes another loaded native plugin's dock widget by id.
+    SetNativeWidgetOpen { native_id: &'static str, open: bool },
     /// Switches Studio's active transform tool (e.g. Move / Rotate) to stay in
     /// sync with a native plugin's viewport gizmo mode.
     SetTool(crate::app::Tool),
@@ -125,6 +127,10 @@ pub trait NativePlugin: Any {
 
     /// Called once right after the plugin instance is created and added to the host.
     fn on_load(&mut self) {}
+    /// Whether a dock widget should be shown the first time this plugin loads.
+    fn widget_open_by_default(&self) -> bool {
+        false
+    }
     /// Called right before the plugin is unloaded/removed from the host.
     fn on_unload(&mut self, _ctx: &mut NativeHostCtx<'_>) {}
     /// Called when the editor opens a different place / document.
@@ -378,13 +384,14 @@ impl NativePluginHost {
         let mut plugin = (entry.factory)();
         let meta = plugin.meta();
         plugin.on_load();
+        let want_open = meta.widget.is_some() && plugin.widget_open_by_default();
         let id = alloc_id();
         self.loaded.push(HostedNativePlugin {
             id,
             meta,
             plugin,
             widget_open: false,
-            want_open: false,
+            want_open,
             last_notified_open: false,
         });
         self.rev = self.rev.wrapping_add(1);
@@ -597,6 +604,7 @@ impl NativePluginHost {
 /// Registers Rustudio's default suite of modular native Rust plugins into `host`.
 pub fn register_default_suite(host: &mut NativePluginHost) {
     host.register_factory(crate::anim_editor::host::plugin_entry());
+    host.register_factory(crate::anim_editor::ruanimator_host::plugin_entry());
     host.register_factory(crate::command_bar::plugin_entry());
     super::builtin_suite::register(host);
 }

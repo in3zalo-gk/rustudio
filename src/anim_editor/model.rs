@@ -1222,6 +1222,10 @@ pub struct AnimationData {
     pub metadata: Metadata,
     pub events: Events,
     pub instances: BTreeMap<String, InstanceData>,
+    /// Direct BasePart property channels. `serialization` stores both the
+    /// document-local ref and a structural locator in its KeyframeSequence
+    /// extension so saved clips can rebind targets after a document reload.
+    pub part_tracks: Vec<crate::anim_editor::part_tracks::PartPropertyTrack>,
 }
 
 impl AnimationData {
@@ -1246,6 +1250,7 @@ impl AnimationData {
             metadata,
             events: Events::default(),
             instances,
+            part_tracks: Vec::new(),
         }
     }
 
@@ -1483,6 +1488,11 @@ impl AnimationData {
         }
         if let Some(&last_ev) = self.events.keyframes.last() {
             max_end = max_end.max(last_ev);
+        }
+        for track in &self.part_tracks {
+            if let Some(tick) = track.keyframes.iter().map(|key| key.tick).max() {
+                max_end = max_end.max(tick);
+            }
         }
         self.metadata.end_tick = max_end;
     }

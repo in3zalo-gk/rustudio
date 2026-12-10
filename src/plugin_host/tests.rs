@@ -1713,7 +1713,7 @@ fn suite_disable_persists_and_survives_sync_builtin_choices() {
 }
 
 #[test]
-fn all_nine_rust_builtin_suite_plugins_register_toggle_and_coordinate_with_choices() {
+fn all_rust_builtin_suite_plugins_register_toggle_and_coordinate_with_choices() {
     use super::builtin_suite;
     use rustudio_core::rustudio_settings::{BuiltinToolChoices, ToolImpl};
 
@@ -1722,6 +1722,7 @@ fn all_nine_rust_builtin_suite_plugins_register_toggle_and_coordinate_with_choic
 
     let expected = [
         crate::anim_editor::host::PLUGIN_ID,
+        crate::anim_editor::ruanimator_host::PLUGIN_ID,
         crate::command_bar::PLUGIN_ID,
         builtin_suite::TOOLBOX_ID,
         builtin_suite::TERRAIN_EDITOR_ID,
@@ -1733,17 +1734,23 @@ fn all_nine_rust_builtin_suite_plugins_register_toggle_and_coordinate_with_choic
         builtin_suite::UI_EDITOR_ID,
     ];
     let registered: Vec<&str> = host.native().registered().map(|m| m.id).collect();
-    assert_eq!(registered.len(), expected.len(), "expected all 10 native Rust suite plugins");
+    assert_eq!(registered.len(), expected.len(), "expected all 11 native Rust suite plugins");
     for id in expected {
         assert!(host.native().has_factory(id), "missing factory for {id}");
     }
 
-    // Default choices load all 9 without starting a Luau EditVm.
+    // Default choices load all 11 without starting a Luau EditVm.
     host.sync_native_builtins(BuiltinToolChoices::default(), None);
     assert!(host.edit_lua().is_none());
     for id in expected {
         assert!(host.native().is_loaded(id), "{id} should be loaded by default");
     }
+    assert!(host
+        .native()
+        .widget_views()
+        .iter()
+        .any(|view| view.native_id == crate::anim_editor::ruanimator_host::PLUGIN_ID && view.want_open),
+        "RuANIMATOR should open its dedicated dock panel by default");
 
     // Disabling each plugin via suite toggle unloads only that plugin.
     for id in builtin_suite::ALL_IDS {
@@ -1783,6 +1790,7 @@ fn all_nine_rust_builtin_suite_plugins_register_toggle_and_coordinate_with_choic
     }
     assert!(host.native().is_loaded(crate::command_bar::PLUGIN_ID));
     assert!(host.native().is_loaded(builtin_suite::ASSET_MANAGER_ID));
+    assert!(host.native().is_loaded(crate::anim_editor::ruanimator_host::PLUGIN_ID));
 }
 
 #[test]

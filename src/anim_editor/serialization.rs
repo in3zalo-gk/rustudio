@@ -13,6 +13,7 @@ use glam::{Mat3, Quat, Vec3};
 use rbx_dom_weak::types::{BinaryString, Enum, Ref, Variant};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 use rustudio_core::doc::Document;
+use serde::{Deserialize, Serialize};
 use rustudio_core::math::Xform;
 
 use crate::anim_editor::constants::{
@@ -450,6 +451,339 @@ fn build_hierarchy_paths(
 }
 
 // ============================================================================
+// Lossless private extension for BasePart property tracks
+// ============================================================================
+
+const PART_TRACKS_EXTENSION_NAME: &str = "RustudioPartPropertyTracks_v1";
+const PART_TRACKS_EXTENSION_FORMAT: &str = "rustudio-part-property-tracks";
+const PART_TRACKS_EXTENSION_VERSION: u32 = 1;
+const MAX_PART_TRACKS_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PART_TRACKS: usize = 100_000;
+const MAX_PART_KEYFRAMES: usize = 1_000_000;
+const MAX_PART_TARGET_DEPTH: usize = 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SavedPartTracks {
+    format: String,
+    version: u32,
+    tracks: Vec<SavedPartTrack>,
+}
+
+/// JSON numbers are limited to u64 by serde_json's default Number model.
+/// Encode Roblox DOM references as decimal strings so every u128 is lossless;
+/// still accept legacy numeric references that fit in u64.
+mod u128_decimal {
+    use serde::de::{Error, Visitor};
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    pub fn serialize<S>(value: &u128, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&value.to_string())
+    }
+
+    struct U128Visitor;
+
+    impl<'de> Visitor<'de> for U128Visitor {
+        type Value = u128;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a decimal u128 string or a legacy nonnegative JSON integer")
+        }
+
+        fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+        where
+            E: Error,
+        {
+            Ok(u128::from(value))
+        }
+
+        fn visit_u128<E>(self, value: u128) -> Result<Self::Value, E>
+        where
+            E: Error,
+        {
+            Ok(value)
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: Error,
+        {
+            value.parse().map_err(E::custom)
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<u128, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(U128Visitor)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SavedPartTrack {
+    /// Fallback for an in-memory/same-document reload. Structural locator is
+    /// authoritative after the document's refs have been regenerated.
+    #[serde(with = "u128_decimal")]
+    target_ref: u128,
+    target_path: Option<Vec<SavedPathSegment>>,
+    keyframes: Vec<SavedPartKeyframe>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SavedPathSegment {
+    class: String,
+    name: String,
+    same_class_name_ordinal: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SavedPartKeyframe {
+    tick: Tick,
+    size_bits: Option<[u32; 3]>,
+    transparency_bits: Option<u32>,
+    color_bits: Option<[u32; 3]>,
+    easing_style: u32,
+    easing_direction: u32,
+}
+
+fn part_target_path(doc: &Document, target: Ref) -> Option<Vec<SavedPathSegment>> {
+    let root = doc.dom.root_ref();
+    let mut current = target;
+    let mut reverse_path = Vec::new();
+    loop {
+        if reverse_path.len() >= MAX_PART_TARGET_DEPTH {
+            return None;
+        }
+        let instance = doc.dom.get_by_ref(current)?;
+        let parent = instance.parent();
+        let ordinal = if parent.is_none() {
+            0
+        } else {
+            let parent_instance = doc.dom.get_by_ref(parent)?;
+            let mut matching_count = 0usize;
+            for sibling_ref in parent_instance.children() {
+                let sibling = doc.dom.get_by_ref(*sibling_ref)?;
+                if sibling.class == instance.class && sibling.name == instance.name {
+                    matching_count = matching_count.checked_add(1)?;
+                }
+            }
+            // Structural paths are safe only when every segment is unique.
+            if matching_count != 1 {
+                return None;
+            }
+            0
+        };
+        reverse_path.push(SavedPathSegment {
+            class: instance.class.to_string(),
+            name: instance.name.clone(),
+            same_class_name_ordinal: ordinal,
+        });
+        if current == root {
+            break;
+        }
+        if parent.is_none() {
+            return None;
+        }
+        current = parent;
+    }
+    reverse_path.reverse();
+    Some(reverse_path)
+}
+
+fn resolve_part_target_path(doc: &Document, path: &[SavedPathSegment]) -> Option<Ref> {
+    if path.is_empty() || path.len() > MAX_PART_TARGET_DEPTH {
+        return None;
+    }
+    let mut current = doc.dom.root_ref();
+    let root_segment = path.first()?;
+    if root_segment.same_class_name_ordinal != 0 {
+        return None;
+    }
+    let root_instance = doc.dom.get_by_ref(current)?;
+    if root_instance.class.as_str() != root_segment.class || root_instance.name != root_segment.name {
+        return None;
+    }
+    for segment in &path[1..] {
+        let parent = doc.dom.get_by_ref(current)?;
+        if segment.same_class_name_ordinal != 0 {
+            return None;
+        }
+        let mut matches = parent.children().iter().filter_map(|child_ref| {
+            let child = doc.dom.get_by_ref(*child_ref)?;
+            (child.class.as_str() == segment.class && child.name == segment.name)
+                .then_some(*child_ref)
+        });
+        current = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+    }
+    doc.dom
+        .get_by_ref(current)
+        .filter(|instance| rustudio_core::doc::is_a(&instance.class, "BasePart"))?;
+    Some(current)
+}
+
+fn valid_part_keyframe_values(
+    size: Option<glam::Vec3>,
+    transparency: Option<f32>,
+    color: Option<[f32; 3]>,
+) -> bool {
+    size.is_none_or(|value| {
+        value.is_finite() && value.x > 0.0 && value.y > 0.0 && value.z > 0.0
+    }) && transparency.is_none_or(|value| value.is_finite() && (0.0..=1.0).contains(&value))
+        && color.is_none_or(|rgb| {
+            rgb.into_iter()
+                .all(|value| value.is_finite() && (0.0..=1.0).contains(&value))
+        })
+        && (size.is_some() || transparency.is_some() || color.is_some())
+}
+
+fn saved_part_tracks(doc: &Document, tracks: &[crate::anim_editor::part_tracks::PartPropertyTrack]) -> Result<SavedPartTracks, String> {
+    let mut saved_tracks = Vec::with_capacity(tracks.len());
+    for (index, track) in tracks.iter().enumerate() {
+        if !doc.dom.get_by_ref(track.target).is_some_and(|i| rustudio_core::doc::is_a(&i.class, "BasePart")) {
+            return Err(format!("Part track {index} target is missing or is not a BasePart"));
+        }
+        let target_path = part_target_path(doc, track.target)
+            .ok_or_else(|| format!("Part track {index} has no unique structural path; refusing unsafe save"))?;
+        saved_tracks.push(SavedPartTrack {
+            target_ref: rbx_dom_weak::ref_order(track.target),
+            target_path: Some(target_path),
+            keyframes: track.keyframes.iter().map(|key| SavedPartKeyframe {
+                tick: key.tick,
+                size_bits: key.size.map(|v| v.to_array().map(f32::to_bits)),
+                transparency_bits: key.transparency.map(f32::to_bits),
+                color_bits: key.color.map(|rgb| rgb.map(f32::to_bits)),
+                easing_style: key.easing_style.to_u32(),
+                easing_direction: key.easing_direction.to_u32(),
+            }).collect(),
+        });
+    }
+    Ok(SavedPartTracks { format: PART_TRACKS_EXTENSION_FORMAT.to_string(), version: PART_TRACKS_EXTENSION_VERSION, tracks: saved_tracks })
+}
+
+/// Validate extension metadata before any save can replace an existing clip.
+pub fn validate_part_track_save(doc: &Document, data: &AnimationData) -> Result<(), String> {
+    if data.part_tracks.is_empty() { return Ok(()); }
+    if data.is_channel_animation() {
+        return Err("CurveAnimation part-property-track persistence is not implemented; refusing to save and lose those tracks".into());
+    }
+    if data.part_tracks.len() > MAX_PART_TRACKS { return Err("Part-track extension exceeds the safe track limit".into()); }
+    let mut total_keys = 0usize;
+    let mut targets = BTreeSet::new();
+    for (index, track) in data.part_tracks.iter().enumerate() {
+        if !targets.insert(rbx_dom_weak::ref_order(track.target)) { return Err(format!("Duplicate part-track target at track {index}; refusing ambiguous save")); }
+        if track.keyframes.len() > MAX_PART_KEYFRAMES { return Err(format!("Part track {index} exceeds the safe keyframe limit")); }
+        total_keys = total_keys.checked_add(track.keyframes.len()).ok_or_else(|| "Part-track keyframe count overflow".to_string())?;
+        if total_keys > MAX_PART_KEYFRAMES { return Err("Part-track extension exceeds the safe total keyframe limit".into()); }
+        for (key_index, key) in track.keyframes.iter().enumerate() {
+            if !valid_part_keyframe_values(key.size, key.transparency, key.color) {
+                return Err(format!("Invalid property values in part track {index}, keyframe {key_index}"));
+            }
+        }
+    }
+    let payload = serde_json::to_vec(&saved_part_tracks(doc, &data.part_tracks)?)
+        .map_err(|error| format!("Failed to encode part-track metadata: {error}"))?;
+    if payload.len() > MAX_PART_TRACKS_PAYLOAD_BYTES { return Err("Part-track extension exceeds the safe payload limit".into()); }
+    Ok(())
+}
+
+fn load_part_tracks(doc: &Document, seq_ref: Ref) -> Result<Vec<crate::anim_editor::part_tracks::PartPropertyTrack>, String> {
+    let seq = doc.dom.get_by_ref(seq_ref).ok_or_else(|| "KeyframeSequence reference not found".to_string())?;
+    let mut payload = None;
+    for child_ref in seq.children() {
+        let Some(child) = doc.dom.get_by_ref(*child_ref) else { continue };
+        if child.name != PART_TRACKS_EXTENSION_NAME {
+            continue;
+        }
+        if child.class.as_str() != "StringValue" {
+            return Err("Part-track extension has an unexpected class; refusing to discard it".to_string());
+        }
+        if payload.is_some() {
+            return Err("Duplicate part-track extensions found; refusing ambiguous data".to_string());
+        }
+        payload = match doc.prop(*child_ref, "Value") {
+            Some(Variant::String(value)) => Some(value),
+            _ => return Err("Part-track extension is missing its StringValue payload".to_string()),
+        };
+    }
+    let Some(payload) = payload else { return Ok(Vec::new()) };
+    if payload.len() > MAX_PART_TRACKS_PAYLOAD_BYTES {
+        return Err("Part-track extension exceeds the safe payload limit".to_string());
+    }
+    let saved: SavedPartTracks = serde_json::from_str(&payload)
+        .map_err(|error| format!("Invalid part-track extension (data preserved): {error}"))?;
+    if saved.format != PART_TRACKS_EXTENSION_FORMAT || saved.version != PART_TRACKS_EXTENSION_VERSION {
+        return Err(format!("Unsupported part-track extension format/version: {}/{}", saved.format, saved.version));
+    }
+    if saved.tracks.len() > MAX_PART_TRACKS {
+        return Err("Part-track extension exceeds the safe track limit".to_string());
+    }
+    let mut tracks = Vec::with_capacity(saved.tracks.len());
+    let mut seen_targets = BTreeSet::new();
+    let mut total_keys = 0usize;
+    for (track_index, saved_track) in saved.tracks.into_iter().enumerate() {
+        if saved_track.target_ref == 0 || saved_track.keyframes.len() > MAX_PART_KEYFRAMES {
+            return Err(format!("Invalid or oversized part track {track_index}; refusing data loss"));
+        }
+        total_keys = total_keys.checked_add(saved_track.keyframes.len())
+            .ok_or_else(|| "Part-track keyframe count overflow".to_string())?;
+        if total_keys > MAX_PART_KEYFRAMES {
+            return Err("Part-track extension exceeds the safe total keyframe limit".to_string());
+        }
+        let raw_ref = Ref::some(saved_track.target_ref);
+        // Every v1 extension is required to carry a structural locator. Without
+        // it we cannot verify a raw ref or safely rebind it after a reload.
+        let path = saved_track.target_path.as_deref()
+            .ok_or_else(|| format!("Part track {track_index} is missing its structural path; refusing unsafe load"))?;
+        let path_ref = resolve_part_target_path(doc, path)
+            .ok_or_else(|| format!("Part track {track_index} structural path is missing or ambiguous; refusing unsafe load"))?;
+        let target = if let Some(instance) = doc.dom.get_by_ref(raw_ref) {
+            if !rustudio_core::doc::is_a(&instance.class, "BasePart") {
+                return Err(format!("Part track {track_index} raw reference exists but is not a BasePart; refusing fallback"));
+            }
+            if path_ref != raw_ref {
+                return Err(format!("Part track {track_index} raw reference conflicts with its structural path"));
+            }
+            raw_ref
+        } else {
+            path_ref
+        };
+        if !seen_targets.insert(rbx_dom_weak::ref_order(target)) {
+            return Err(format!("Duplicate target in part track {track_index}; refusing ambiguous data"));
+        }
+        let mut keyframes = Vec::with_capacity(saved_track.keyframes.len());
+        for (key_index, key) in saved_track.keyframes.into_iter().enumerate() {
+            let easing_style = EasingStyle::from_u32(key.easing_style)
+                .ok_or_else(|| format!("Unknown easing style in part track {track_index}"))?;
+            let easing_direction = EasingDirection::from_u32(key.easing_direction)
+                .ok_or_else(|| format!("Unknown easing direction in part track {track_index}"))?;
+            let size = key.size_bits.map(|v| glam::Vec3::new(f32::from_bits(v[0]), f32::from_bits(v[1]), f32::from_bits(v[2])));
+            let transparency = key.transparency_bits.map(f32::from_bits);
+            let color = key.color_bits.map(|rgb| rgb.map(f32::from_bits));
+            if !valid_part_keyframe_values(size, transparency, color) {
+                return Err(format!("Invalid property values in part track {track_index}, keyframe {key_index}"));
+            }
+            keyframes.push(crate::anim_editor::part_tracks::PartPropertyKeyframe {
+                tick: key.tick,
+                size,
+                transparency,
+                color,
+                easing_style,
+                easing_direction,
+            });
+        }
+        tracks.push(crate::anim_editor::part_tracks::PartPropertyTrack { target, keyframes });
+    }
+    Ok(tracks)
+}
+
+// ============================================================================
 // 1. KeyframeSequence <-> AnimationData
 // ============================================================================
 
@@ -551,7 +885,12 @@ pub fn from_keyframe_sequence(
         }
     }
 
-    data.metadata.end_tick = end_tick;
+    data.part_tracks = load_part_tracks(doc, seq_ref)?;
+    data.metadata.end_tick = data
+        .part_tracks
+        .iter()
+        .flat_map(|track| track.keyframes.iter().map(|key| key.tick))
+        .fold(end_tick, Tick::max);
     Ok(data)
 }
 
@@ -692,7 +1031,8 @@ pub fn to_keyframe_sequence(
     parent: Ref,
     data: &AnimationData,
     rig: Option<&RigCache>,
-) -> Ref {
+) -> Result<Ref, String> {
+    validate_part_track_save(doc, data)?;
     let mut seq = InstanceBuilder::new("KeyframeSequence")
         .with_name(data.metadata.name.clone())
         .with_property("Loop", Variant::Bool(data.metadata.looping))
@@ -789,9 +1129,19 @@ pub fn to_keyframe_sequence(
         seq = seq.with_child(kf_builder);
     }
 
+    if !data.part_tracks.is_empty() {
+        let payload = serde_json::to_string(&saved_part_tracks(doc, &data.part_tracks)?)
+            .map_err(|error| format!("Failed to encode part-track metadata: {error}"))?;
+        seq = seq.with_child(
+            InstanceBuilder::new("StringValue")
+                .with_name(PART_TRACKS_EXTENSION_NAME)
+                .with_property("Value", Variant::String(payload)),
+        );
+    }
+
     let r = doc.dom.insert(parent, seq);
     doc.mark_tree(parent);
-    r
+    Ok(r)
 }
 
 // ============================================================================
@@ -1204,7 +1554,10 @@ pub fn to_curve_animation(
     parent: Ref,
     data: &AnimationData,
     rig: Option<&RigCache>,
-) -> Ref {
+) -> Result<Ref, String> {
+    if !data.part_tracks.is_empty() {
+        return Err("CurveAnimation part-property-track persistence is not implemented; refusing to discard tracks".into());
+    }
     let mut anim = InstanceBuilder::new("CurveAnimation")
         .with_name(data.metadata.name.clone())
         .with_property("Loop", Variant::Bool(data.metadata.looping))
@@ -1318,7 +1671,7 @@ pub fn to_curve_animation(
 
     let r = doc.dom.insert(parent, anim);
     doc.mark_tree(parent);
-    r
+    Ok(r)
 }
 
 // ============================================================================
@@ -1447,18 +1800,28 @@ pub fn import_fbx_file(
 // 4. `.rbxm` / `.rbxmx` Export & Import
 // ============================================================================
 
+/// Reject standalone clip exports that cannot carry the part targets needed
+/// to rebind the project's lossless part-track extension.
+fn validate_clip_export(data: &AnimationData) -> Result<(), String> {
+    if !data.part_tracks.is_empty() {
+        return Err("Standalone Roblox export is disabled for clips with part-property tracks: the exported KeyframeSequence does not contain the target BaseParts, so those tracks cannot be rebound losslessly. Save the clip inside its project instead.".to_string());
+    }
+    Ok(())
+}
+
 /// Encodes `data` into standalone binary `.rbxm` bytes (`KeyframeSequence` or
-/// `CurveAnimation`) ready for saving or uploading to Roblox.
+/// `CurveAnimation`) only when all track data is representable without loss.
 pub fn encode_clip_to_rbxm_bytes(
     data: &AnimationData,
     rig: Option<&RigCache>,
 ) -> Result<Vec<u8>, String> {
+    validate_clip_export(data)?;
     let mut scratch = Document::new_place();
     let root = scratch.dom.root_ref();
     let clip_ref = if data.is_channel_animation() {
-        to_curve_animation(&mut scratch, root, data, rig)
+        to_curve_animation(&mut scratch, root, data, rig)?
     } else {
-        to_keyframe_sequence(&mut scratch, root, data, rig)
+        to_keyframe_sequence(&mut scratch, root, data, rig)?
     };
     let mut bytes = Vec::new();
     rustudio_core::doc::binary_to_writer(&mut bytes, &scratch.dom, &[clip_ref])
@@ -1474,6 +1837,7 @@ pub fn export_clip_to_rbxm(
     rig: Option<&RigCache>,
     path: &Path,
 ) -> Result<(), String> {
+    validate_clip_export(data)?;
     let xml = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("rbxmx") || e.eq_ignore_ascii_case("rbxlx"));
@@ -1481,9 +1845,9 @@ pub fn export_clip_to_rbxm(
         let mut scratch = Document::new_place();
         let root = scratch.dom.root_ref();
         let clip_ref = if data.is_channel_animation() {
-            to_curve_animation(&mut scratch, root, data, rig)
+            to_curve_animation(&mut scratch, root, data, rig)?
         } else {
-            to_keyframe_sequence(&mut scratch, root, data, rig)
+            to_keyframe_sequence(&mut scratch, root, data, rig)?
         };
         let mut out = Vec::new();
         rbx_xml::to_writer_default(&mut out, &scratch.dom, &[clip_ref])
@@ -1554,6 +1918,162 @@ mod tests {
     };
     use crate::anim_editor::state::{MigrationChoice, ValidationSeverity};
     use rbx_dom_weak::types::CFrame;
+    use rbx_dom_weak::ustr;
+
+    fn make_part_track_test_doc() -> (Document, Ref, Ref, Ref) {
+        let mut doc = Document::new_place();
+        let workspace = doc.workspace().unwrap();
+        let model = doc.insert(workspace, InstanceBuilder::new("Model").with_name("PartTrackRig"));
+        let first = doc.insert(model, InstanceBuilder::new("Part").with_name("First"));
+        let second = doc.insert(model, InstanceBuilder::new("Part").with_name("Target"));
+        (doc, workspace, first, second)
+    }
+
+    #[test]
+    fn part_tracks_roundtrip_bit_exact_and_rebind_by_structural_locator() {
+        use crate::anim_editor::part_tracks::{PartPropertyKeyframe, PartPropertyTrack};
+
+        let (mut source, source_parent, first, target) = make_part_track_test_doc();
+        let mut animation = AnimationData::new("Part properties");
+        animation.part_tracks.push(PartPropertyTrack {
+            target,
+            keyframes: vec![PartPropertyKeyframe {
+                tick: 1337,
+                size: Some(Vec3::new(1.25, 2.0, 2.75)),
+                transparency: Some(f32::from_bits(0x8000_0000)),
+                color: Some([0.1, 0.25, 1.0]),
+                easing_style: EasingStyle::CubicV2,
+                easing_direction: EasingDirection::Out,
+            }],
+        });
+        let sequence = to_keyframe_sequence(&mut source, source_parent, &animation, None).unwrap();
+        let loaded = from_keyframe_sequence(&source, sequence, 30).unwrap();
+        assert_eq!(loaded.part_tracks.len(), 1);
+        assert_eq!(loaded.part_tracks[0].target, target);
+        let saved = &loaded.part_tracks[0].keyframes[0];
+        let expected = &animation.part_tracks[0].keyframes[0];
+        assert_eq!(saved.tick, expected.tick);
+        assert_eq!(saved.size.unwrap().to_array().map(f32::to_bits), expected.size.unwrap().to_array().map(f32::to_bits));
+        assert_eq!(saved.transparency.unwrap().to_bits(), expected.transparency.unwrap().to_bits());
+        assert_eq!(saved.color.unwrap().map(f32::to_bits), expected.color.unwrap().map(f32::to_bits));
+        assert_eq!(saved.easing_style, expected.easing_style);
+        assert_eq!(saved.easing_direction, expected.easing_direction);
+        assert_eq!(loaded.metadata.end_tick, 1337);
+
+        let extension_ref = source.dom.get_by_ref(sequence).unwrap().children().iter().copied()
+            .find(|child| source.dom.get_by_ref(*child).is_some_and(|inst| inst.name == PART_TRACKS_EXTENSION_NAME))
+            .unwrap();
+        let payload = match source.prop(extension_ref, "Value").unwrap() {
+            Variant::String(value) => value,
+            other => panic!("unexpected extension payload: {other:?}"),
+        };
+        // Use the typed representation: JSON's generic Value cannot preserve
+        // all u128 reference values exactly.
+        let mut saved_payload: SavedPartTracks = serde_json::from_str(&payload).unwrap();
+        saved_payload.tracks[0].target_ref = u128::MAX;
+
+        let (mut reloaded_doc, parent, _reloaded_first, reloaded_target) = make_part_track_test_doc();
+        let reloaded_sequence = reloaded_doc.insert(parent, InstanceBuilder::new("KeyframeSequence").with_name("Reloaded"));
+        reloaded_doc.insert(
+            reloaded_sequence,
+            InstanceBuilder::new("StringValue")
+                .with_name(PART_TRACKS_EXTENSION_NAME)
+                .with_property("Value", Variant::String(serde_json::to_string(&saved_payload).unwrap())),
+        );
+        let rebound = from_keyframe_sequence(&reloaded_doc, reloaded_sequence, 30).unwrap();
+        assert_eq!(rebound.part_tracks[0].target, reloaded_target);
+        let target_parent = reloaded_doc.dom.get_by_ref(reloaded_target).unwrap().parent();
+        reloaded_doc.insert(target_parent, InstanceBuilder::new("Part").with_name("Target"));
+        assert!(from_keyframe_sequence(&reloaded_doc, reloaded_sequence, 30).is_err());
+
+        // A raw ref which still exists must agree with the path; never let it
+        // silently override a path that identifies a different part.
+        saved_payload.tracks[0].target_ref = rbx_dom_weak::ref_order(target);
+        saved_payload.tracks[0].target_path = part_target_path(&source, first);
+        source.set_prop_live(
+            extension_ref,
+            ustr("Value"),
+            Variant::String(serde_json::to_string(&saved_payload).unwrap()),
+        );
+        let error = from_keyframe_sequence(&source, sequence, 30).unwrap_err();
+        assert!(error.contains("conflicts with its structural path"));
+    }
+
+    #[test]
+    fn part_track_save_rejects_invalid_values_before_inserting_clip() {
+        use crate::anim_editor::part_tracks::{PartPropertyKeyframe, PartPropertyTrack};
+
+        let (mut doc, parent, _first, target) = make_part_track_test_doc();
+        let mut animation = AnimationData::new("Invalid metadata");
+        animation.part_tracks.push(PartPropertyTrack {
+            target,
+            keyframes: vec![PartPropertyKeyframe {
+                tick: 1,
+                size: None,
+                transparency: Some(f32::NAN),
+                color: None,
+                easing_style: EasingStyle::Linear,
+                easing_direction: EasingDirection::In,
+            }],
+        });
+        let children_before = doc.dom.get_by_ref(parent).unwrap().children().len();
+        assert!(to_keyframe_sequence(&mut doc, parent, &animation, None).is_err());
+        assert_eq!(doc.dom.get_by_ref(parent).unwrap().children().len(), children_before);
+
+        animation.part_tracks[0].keyframes[0].transparency = Some(0.5);
+        animation.part_tracks[0].keyframes[0].size = Some(Vec3::new(-1.0, 1.0, 1.0));
+        assert!(to_keyframe_sequence(&mut doc, parent, &animation, None).is_err());
+        animation.part_tracks[0].keyframes[0].size = None;
+        animation.part_tracks[0].keyframes[0].transparency = Some(1.1);
+        assert!(validate_part_track_save(&doc, &animation).is_err());
+        animation.part_tracks[0].keyframes[0].transparency = Some(0.5);
+        animation.part_tracks[0].keyframes[0].color = Some([0.1, 1.01, 0.2]);
+        assert!(validate_part_track_save(&doc, &animation).is_err());
+        assert_eq!(doc.dom.get_by_ref(parent).unwrap().children().len(), children_before);
+    }
+
+    #[test]
+    fn part_track_save_rejects_nonunique_path_and_curve_animation() {
+        use crate::anim_editor::part_tracks::PartPropertyTrack;
+
+        let (mut doc, parent, _first, target) = make_part_track_test_doc();
+        let model = doc.dom.get_by_ref(target).unwrap().parent();
+        doc.insert(model, InstanceBuilder::new("Part").with_name("Target"));
+        let mut animation = AnimationData::new("Ambiguous");
+        animation.part_tracks.push(PartPropertyTrack { target, keyframes: Vec::new() });
+        let children_before = doc.dom.get_by_ref(parent).unwrap().children().len();
+        assert!(to_keyframe_sequence(&mut doc, parent, &animation, None).is_err());
+        assert_eq!(doc.dom.get_by_ref(parent).unwrap().children().len(), children_before);
+
+        animation.metadata.is_channel_animation = true;
+        assert!(validate_part_track_save(&doc, &animation).is_err());
+        assert!(to_curve_animation(&mut doc, parent, &animation, None).is_err());
+        assert_eq!(doc.dom.get_by_ref(parent).unwrap().children().len(), children_before);
+    }
+
+    #[test]
+    fn failed_rig_save_preserves_existing_clip() {
+        use crate::anim_editor::part_tracks::PartPropertyTrack;
+
+        let mut doc = Document::new_place();
+        let root = make_simple_r15_rig(&mut doc);
+        let mut rig = build_rig_cache(&doc, root);
+        let original = save_clip_to_anim_saves(
+            &mut doc,
+            &mut rig,
+            &AnimationData::new_rig_animation("Original"),
+            "Original",
+        ).unwrap();
+        let existing_name = doc.dom.get_by_ref(original).unwrap().name.clone();
+
+        let mut invalid = AnimationData::new_rig_animation("Replacement");
+        invalid.part_tracks.push(PartPropertyTrack {
+            target: Ref::some(u128::MAX),
+            keyframes: Vec::new(),
+        });
+        assert!(save_clip_to_anim_saves(&mut doc, &mut rig, &invalid, "Original").is_err());
+        assert_eq!(doc.dom.get_by_ref(original).unwrap().name, existing_name);
+    }
 
     #[test]
     fn fbx_track_resolves_root_and_namespace() {
@@ -1675,7 +2195,7 @@ mod tests {
         anim.set_end_tick();
 
         let ws = doc.workspace().unwrap();
-        let seq_ref = to_keyframe_sequence(&mut doc, ws, &anim, Some(&rig));
+        let seq_ref = to_keyframe_sequence(&mut doc, ws, &anim, Some(&rig)).unwrap();
         let back = from_keyframe_sequence(&doc, seq_ref, 30).unwrap();
 
         assert_eq!(back.metadata.name, "WaveClip");
@@ -1769,7 +2289,7 @@ mod tests {
         anim.set_end_tick();
 
         let ws = doc.workspace().unwrap();
-        let curve_ref = to_curve_animation(&mut doc, ws, &anim, Some(&rig));
+        let curve_ref = to_curve_animation(&mut doc, ws, &anim, Some(&rig)).unwrap();
         let back = from_curve_animation(&doc, curve_ref, 30).unwrap();
 
         assert!(back.is_channel_animation());
@@ -1843,7 +2363,7 @@ mod tests {
             anim_saves_ov,
             &AnimationData::new_rig_animation("OldWalk"),
             Some(&rig),
-        );
+        ).unwrap();
         let (_, has_legacy) = list_anim_saves(&doc, rig_ref);
         assert!(has_legacy);
 

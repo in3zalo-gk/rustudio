@@ -1912,25 +1912,29 @@ pub fn save_clip_to_anim_saves_at(
         return Err("Rig no longer exists in document".to_string());
     }
 
+    // Fail before folder creation or replacement if extension metadata cannot
+    // be represented and rebound safely.
+    serialization::validate_part_track_save(doc, data)?;
     let (server_entry, _) = ensure_anim_saves_folder(doc, root_model);
-
-    // Replace any existing saved animation with the same name directly so
-    // periodic autosaves never spam "Delete" onto the place undo stack.
-    if let Some(existing) = find_direct_child_by_name(doc, server_entry, name) {
-        if doc.dom.get_by_ref(existing).is_some() {
-            doc.dom.destroy(existing);
-            doc.selection.retain(|&r| doc.dom.get_by_ref(r).is_some());
-        }
-    }
+    let existing = find_direct_child_by_name(doc, server_entry, name);
 
     let mut named_data = data.clone();
     named_data.metadata.name = name.to_string();
 
     let clip_ref = if named_data.is_channel_animation() {
-        serialization::to_curve_animation(doc, server_entry, &named_data, Some(rig))
+        serialization::to_curve_animation(doc, server_entry, &named_data, Some(rig))?
     } else {
-        serialization::to_keyframe_sequence(doc, server_entry, &named_data, Some(rig))
+        serialization::to_keyframe_sequence(doc, server_entry, &named_data, Some(rig))?
     };
+
+    // The replacement is fully built before the old clip is destroyed. This
+    // leaves the original saved clip intact on every validation/serialization error.
+    if let Some(existing) = existing.filter(|r| doc.dom.get_by_ref(*r).is_some()) {
+        if existing != clip_ref {
+            doc.dom.destroy(existing);
+            doc.selection.retain(|&r| doc.dom.get_by_ref(r).is_some());
+        }
+    }
 
     // Tag with Unix timestamp (matching SaveAnimation).
     let tags = Tags::from(vec![timestamp_secs.to_string()]);

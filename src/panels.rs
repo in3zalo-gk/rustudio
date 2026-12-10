@@ -138,6 +138,9 @@ pub const PLACEMENTS: &[Placement] = &[
     row("audio_discovery", "Audio Discovery", Bottom, &[TabWith("output")], 0.24),
     row("texture_viewer", "Texture Viewer", Bottom, &[TabWith("output")], 0.24),
     row("clip_editor", "Animation Editor", Bottom, &[], 0.3),
+    // Keep the dedicated RuANIMATOR surface beside Explorer; the upstream
+    // Animation Editor remains in its existing bottom placement.
+    row("ru_animator", "RuANIMATOR", Right, &[TabWith("explorer")], 0.24),
     row("scene_analysis", "Scene Analysis", Bottom, &[], 0.22),
     // A narrow full-width strip under all the panes.
     row("command_bar", "Command Bar", BottomFull, &[], 0.05),
@@ -712,6 +715,11 @@ impl Panels {
     }
 
     pub fn restore_window(&mut self, main: &DockState<Tab>, tab: Tab) -> bool {
+        // Single-viewport platforms (Web / iOS / Android) use native in-dock
+        // floating surfaces instead of secondary OS windows.
+        if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android")) {
+            return false;
+        }
         let saved = self.homes.values().find_map(|h| {
             let Home::Window(json) = h else { return None };
             let w = serde_json::from_str::<crate::layout_store::SavedPopped>(json).ok()?;
@@ -912,6 +920,14 @@ mod tests {
     fn remove(dock: &mut DockState<Tab>, t: Tab) {
         let p = dock.find_tab(&t).unwrap();
         dock.remove_tab(p);
+    }
+
+    #[test]
+    fn ruanimator_defaults_to_explorer_side_without_changing_clip_editor() {
+        let ruanimator = placement("ru_animator");
+        assert_eq!(ruanimator.spot, Spot::Right);
+        assert_eq!(ruanimator.near, &[Near::TabWith("explorer")]);
+        assert_eq!(placement("clip_editor").spot, Spot::Bottom);
     }
 
     #[test]

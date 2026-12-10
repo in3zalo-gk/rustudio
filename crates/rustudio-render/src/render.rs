@@ -278,6 +278,10 @@ pub struct Globals {
     pub sun_disc: [f32; 4],
     /// Sun celestial body: xyz linear HDR sun colour (pre-texture, pre-atmos), w 1 = sample bound sun tex.
     pub sun_disc_color: [f32; 4],
+    /// Moon celestial body: xyz moon direction, w tan(MoonAngularSize/2) (0 = hidden).
+    pub moon_disc: [f32; 4],
+    /// Moon celestial body: xyz linear HDR moon colour (pre-texture, pre-atmos), w 1 = sample bound moon tex.
+    pub moon_disc_color: [f32; 4],
 }
 
 /// One local light as the shader reads it (see `Light` in shader.wgsl).
@@ -522,7 +526,9 @@ pub mod gpu_check {
         let limits = limits.unwrap_or_else(|| crate::gpu_caps::required_limits(&adapter.limits()));
         let desc = wgpu::DeviceDescriptor {
             required_limits: limits,
-            required_features: adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+            required_features: adapter.features()
+                & (wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+                    | wgpu::Features::DEPTH_CLIP_CONTROL),
             ..Default::default()
         };
         let (device, queue) = crate::gpu_caps::block_on(adapter.request_device(&desc))
@@ -547,9 +553,11 @@ pub mod gpu_check {
         };
         let cam = Vec3::new(0.0, 20.0, 40.0);
         let view = Mat4::look_at_rh(cam, Vec3::ZERO, Vec3::Y);
+        let view_rel = Mat4::look_to_rh(Vec3::ZERO, -cam.normalize(), Vec3::Y);
         let proj = Mat4::perspective_rh(1.0, 16.0 / 9.0, 0.1, 1000.0);
         let mut globals: Globals = bytemuck::Zeroable::zeroed();
-        globals.view_proj = (proj * view).to_cols_array_2d();
+        globals.view_proj = (proj * view_rel).to_cols_array_2d();
+        globals.cam_pos = [cam.x, cam.y, cam.z, 0.0];
         let sun = Vec3::new(0.3, 0.8, 0.2).normalize();
         let cascades = crate::sun_shadow::cascades(cam, -cam.normalize(), [0.5, 0.9], sun, 0.2);
         // A projected decal can have no triangles on its chosen face.
@@ -705,7 +713,8 @@ pub mod gpu_check {
         // (a device that cannot sample multisampled textures never builds 4x)
         let sample_counts: &[u32] = if caps.sampled_msaa() { &[1, SAMPLES] } else { &[1] };
         for &samples in sample_counts {
-            drop(crate::world_gui::WorldGuiPass::new(&device, &queue, DISPLAY_FORMAT, samples));
+            drop(crate::world_gui::WorldGuiPass::new(&device, &queue, DISPLAY_FORMAT, samples, caps.storage_buffers()));
+            drop(crate::world_gui::WorldGuiPass::new(&device, &queue, DISPLAY_FORMAT, samples, false));
             drop(crate::forcefield::ForceFieldPass::new(&device, &queue, SCENE_FORMAT, samples));
             drop(crate::highlight::HighlightPass::new(&device, DISPLAY_FORMAT, DEPTH_FORMAT, samples, std::mem::size_of::<Vertex>() as u64));
         }
@@ -773,7 +782,9 @@ mod gpu_tests {
         let limits = crate::gpu_caps::required_limits(&adapter.limits());
         let desc = wgpu::DeviceDescriptor {
             required_limits: limits,
-            required_features: adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+            required_features: adapter.features()
+                & (wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+                    | wgpu::Features::DEPTH_CLIP_CONTROL),
             ..Default::default()
         };
         let (device, queue) = pollster::block_on(adapter.request_device(&desc)).unwrap();
@@ -813,7 +824,9 @@ mod gpu_tests {
         let limits = crate::gpu_caps::required_limits(&adapter.limits());
         let desc = wgpu::DeviceDescriptor {
             required_limits: limits,
-            required_features: adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+            required_features: adapter.features()
+                & (wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+                    | wgpu::Features::DEPTH_CLIP_CONTROL),
             ..Default::default()
         };
         let (device, queue) = pollster::block_on(adapter.request_device(&desc)).unwrap();
@@ -1006,6 +1019,26 @@ mod gpu_tests {
         assert!(
             center_sunset[0] > outer_sunset[0].saturating_add(40),
             "sunset sun disc must stand out against sunset sky: center={center_sunset:?}, outer={outer_sunset:?}"
+        );
+
+        // 7. Midnight (2:00): Moon disc renders brightly at GetMoonDirection
+        //    and hides cleanly when CelestialBodiesShown = false.
+        let sun_night = crate::lighting::sun_direction(2.0, 0.0);
+        let moon_dir = Vec3::new(-sun_night.x, -sun_night.y, sun_night.z).normalize();
+        let doc_moon = make_doc(2.0, 11.0, true, "rbxasset://sky/sun.jpg", false);
+        let img_moon = render_looking_at(&mut r, &doc_moon, moon_dir);
+        let moon_center = px_at(&img_moon, 128, 128);
+        let moon_outer = px_at(&img_moon, 128 + 60, 128);
+        assert!(
+            moon_center[0] >= 140 && moon_center[0] > moon_outer[0].saturating_add(80),
+            "moon disc must render brightly at midnight: center={moon_center:?}, outer={moon_outer:?}"
+        );
+        let doc_moon_hidden = make_doc(2.0, 11.0, false, "rbxasset://sky/sun.jpg", false);
+        let img_moon_hidden = render_looking_at(&mut r, &doc_moon_hidden, moon_dir);
+        let moon_hidden_px = px_at(&img_moon_hidden, 128, 128);
+        assert!(
+            moon_hidden_px[0] < 80,
+            "CelestialBodiesShown=false must hide the moon disc, got {moon_hidden_px:?}"
         );
 
         crate::render_thread::wait();
@@ -1396,9 +1429,10 @@ mod cull_tests {
     /// One frame from `cam` looking along `dir`, the sun straight overhead.
     fn draw(r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3) -> RenderStats {
         let view = Mat4::look_to_rh(cam, dir, Vec3::Y);
+        let view_rel = Mat4::look_to_rh(Vec3::ZERO, dir, Vec3::Y);
         let proj = Mat4::perspective_rh(1.0, 16.0 / 9.0, 0.1, 1000.0);
         let mut globals: Globals = bytemuck::Zeroable::zeroed();
-        globals.view_proj = (proj * view).to_cols_array_2d();
+        globals.view_proj = (proj * view_rel).to_cols_array_2d();
         globals.cam_pos = [cam.x, cam.y, cam.z, 0.0];
         let cascades = crate::sun_shadow::cascades(cam, dir, [0.5 * 16.0 / 9.0, 0.5], Vec3::Y, 0.2);
         let frame = Frame {
@@ -1474,7 +1508,7 @@ mod cull_tests {
         cam.pitch = 0.0;
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 180.0));
         let vp_cull = cam.view_proj(rect);
-        let vp_gpu = cam.view_proj_reverse_z(rect);
+        let vp_gpu = cam.view_proj_reverse_z_rel(rect);
         let dir = cam.forward();
         let mut globals: Globals = bytemuck::Zeroable::zeroed();
         globals.view_proj = vp_gpu.to_cols_array_2d();
@@ -1932,6 +1966,15 @@ pub fn frustum(m: Mat4) -> [glam::Vec4; 5] {
     [n(r3 + r0), n(r3 - r0), n(r3 + r1), n(r3 - r1), n(r2)]
 }
 
+/// Frustum planes from a camera-relative view-projection matrix (supports both
+/// reverse-Z infinite/ortho where `r2.w > 0` and standard 0..1 projection).
+pub fn frustum_rel(m: Mat4) -> [glam::Vec4; 5] {
+    let (r0, r1, r2, r3) = (m.row(0), m.row(1), m.row(2), m.row(3));
+    let n = |p: glam::Vec4| p / p.truncate().length().max(1e-6);
+    let near = if r2.w > 0.0 { r3 - r2 } else { r2 };
+    [n(r3 + r0), n(r3 - r0), n(r3 + r1), n(r3 - r1), n(near)]
+}
+
 fn box_visible(planes: &[glam::Vec4; 5], lo: Vec3, hi: Vec3) -> bool {
     planes.iter().all(|p| {
         let v = Vec3::new(
@@ -1941,6 +1984,11 @@ fn box_visible(planes: &[glam::Vec4; 5], lo: Vec3, hi: Vec3) -> bool {
         );
         p.truncate().dot(v) + p.w >= 0.0
     })
+}
+
+#[inline]
+fn box_visible_rel(planes: &[glam::Vec4; 5], origin: Vec3, lo: Vec3, hi: Vec3) -> bool {
+    box_visible(planes, lo - origin, hi - origin)
 }
 
 /// True when the entire box `[lo, hi]` lies strictly inside all five frustum planes.
@@ -1953,6 +2001,11 @@ fn box_inside(planes: &[glam::Vec4; 5], lo: Vec3, hi: Vec3) -> bool {
         );
         p.truncate().dot(v) + p.w >= 0.0
     })
+}
+
+#[inline]
+fn box_inside_rel(planes: &[glam::Vec4; 5], origin: Vec3, lo: Vec3, hi: Vec3) -> bool {
+    box_inside(planes, lo - origin, hi - origin)
 }
 
 /// World-space AABB of an uploaded `InstanceRaw`.
@@ -1984,6 +2037,11 @@ fn raw_is_solid_occluder(raw: &InstanceRaw) -> bool {
 
 pub fn sphere_visible(planes: &[glam::Vec4; 5], c: Vec3, r: f32) -> bool {
     planes.iter().all(|p| p.truncate().dot(c) + p.w >= -r)
+}
+
+#[inline]
+pub fn sphere_visible_rel(planes: &[glam::Vec4; 5], origin: Vec3, c: Vec3, r: f32) -> bool {
+    sphere_visible(planes, c - origin, r)
 }
 
 
@@ -4092,9 +4150,11 @@ pub struct Renderer {
     forcefield: [Option<crate::forcefield::ForceFieldPass>; 3],
     /// 3D viewport adornments (collaborator camera gizmos, adorn.rs).
     adorn: [Option<crate::adorn::AdornPass>; 3],
-    /// The last frame's view-projection (Highlights draw with it).
+    /// The last frame's camera-relative view-projection (Highlights & Adorn draw with it).
     last_view_proj: Mat4,
-    /// The last frame's ordinary view-projection for Highlight frustum culling.
+    /// The last frame's world camera position matching `last_view_proj`.
+    last_cam_pos: Vec3,
+    /// The last frame's ordinary view-projection.
     last_cull_vp: Mat4,
     /// SurfaceGuis / BillboardGuis tested against the scene's depth (round 23).
     world_gui: [Option<crate::world_gui::WorldGuiPass>; 3],
@@ -4218,10 +4278,14 @@ pub struct Renderer {
     /// Studio's split-sum BRDF table (brdfLUT.dds, RG16F).
     brdf_view: wgpu::TextureView,
     sky_sampler: wgpu::Sampler,
-    /// Cached `Sky.SunTextureId` GPU bind group (`@group(1)`) for `fs_sky`.
+    /// Cached `Sky.SunTextureId` / `Sky.MoonTextureId` GPU bind group (`@group(1)`) for `fs_sky`.
     sun_tex_token: u32,
-    sun_tex_bg: Option<wgpu::BindGroup>,
+    sun_tex_view: Option<wgpu::TextureView>,
     sun_tex_pending: bool,
+    moon_tex_token: u32,
+    moon_tex_view: Option<wgpu::TextureView>,
+    moon_tex_pending: bool,
+    sun_tex_bg: Option<wgpu::BindGroup>,
     /// Studio's light grid: skylight and sun per 4-stud voxel (lightgrid.rs).
     lightgrid_tex: wgpu::Texture,
     lightgrid_view: wgpu::TextureView,
@@ -4991,6 +5055,19 @@ impl Renderer {
         });
         // A cascade of the sun's shadow: depth only, both sides (thin
         // parts). No depth bias: the EVSM test's minimum variance is the bias.
+        // Use hardware per-fragment depth clamping when available so giant
+        // triangles spanning the cascade (e.g. Baseplate) aren't warped by
+        // per-vertex near clamping and far-clipped out of the depth map.
+        let shadow_depth_clamp = device.features().contains(wgpu::Features::DEPTH_CLIP_CONTROL);
+        let shadow_vs_constants: &[(&str, f64)] = if shadow_depth_clamp {
+            &[("SHADOW_DEPTH_CLAMP", 1.0)]
+        } else {
+            &[]
+        };
+        let shadow_vs_opts = wgpu::PipelineCompilationOptions {
+            constants: shadow_vs_constants,
+            ..Default::default()
+        };
         let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("shadow"),
             bind_group_layouts: &[Some(&shadow_bgl), Some(&sun.pass_layout)],
@@ -5002,12 +5079,13 @@ impl Renderer {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_shadow"),
-                compilation_options: Default::default(),
+                compilation_options: shadow_vs_opts.clone(),
                 buffers: &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
             },
             primitive: wgpu::PrimitiveState {
                 topology: T::TriangleList,
                 cull_mode: None,
+                unclipped_depth: shadow_depth_clamp,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -5033,12 +5111,13 @@ impl Renderer {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_shadow_cutout"),
-                compilation_options: Default::default(),
+                compilation_options: shadow_vs_opts.clone(),
                 buffers: &[Some(vertex_layout), Some(instance_layout)],
             },
             primitive: wgpu::PrimitiveState {
                 topology: T::TriangleList,
                 cull_mode: None,
+                unclipped_depth: shadow_depth_clamp,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -5099,12 +5178,13 @@ impl Renderer {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_terrain_shadow"),
-                compilation_options: Default::default(),
+                compilation_options: shadow_vs_opts.clone(),
                 buffers: &[Some(terrain_vertex_layout.clone())],
             },
             primitive: wgpu::PrimitiveState {
                 topology: T::TriangleList,
                 cull_mode: None,
+                unclipped_depth: shadow_depth_clamp,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -5125,12 +5205,13 @@ impl Renderer {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_terrain_shadow"),
-                compilation_options: Default::default(),
+                compilation_options: shadow_vs_opts,
                 buffers: &[Some(terrain_vertex_layout.clone())],
             },
             primitive: wgpu::PrimitiveState {
                 topology: T::TriangleList,
                 cull_mode: Some(wgpu::Face::Back),
+                unclipped_depth: shadow_depth_clamp,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -5186,6 +5267,7 @@ impl Renderer {
             forcefield: [None, None, None],
             adorn: [None, None, None],
             last_view_proj: Mat4::IDENTITY,
+            last_cam_pos: Vec3::ZERO,
             last_cull_vp: Mat4::IDENTITY,
             glass_layout,
             material_epoch: Instant::now(),
@@ -5253,8 +5335,12 @@ impl Renderer {
             brdf_view,
             sky_sampler,
             sun_tex_token: 0,
-            sun_tex_bg: None,
+            sun_tex_view: None,
             sun_tex_pending: false,
+            moon_tex_token: 0,
+            moon_tex_view: None,
+            moon_tex_pending: false,
+            sun_tex_bg: None,
             lightgrid_tex,
             lightgrid_view,
             localgrid_tex,
@@ -6808,24 +6894,33 @@ impl Renderer {
         globals.atmos_glare[3] = if active && self.sky_env_key.is_some() { 1.0 } else { 0.0 };
     }
 
-    /// Loads or caches the GPU texture for `Sky.SunTextureId` (identified by
-    /// `token` from `lighting::globals`). Falls back cleanly to the procedural
-    /// sun disc whenever the texture is absent, pending download, or undecodable.
-    fn sync_sun_texture(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, token: u32) {
+    /// Loads or caches a single celestial texture (`Sky.SunTextureId` or `Sky.MoonTextureId`).
+    /// Returns `true` if the cached view changed.
+    fn load_celestial_view(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        token: u32,
+        cached_token: &mut u32,
+        cached_view: &mut Option<wgpu::TextureView>,
+        pending: &mut bool,
+    ) -> bool {
         if token == 0 {
-            self.sun_tex_token = 0;
-            self.sun_tex_bg = None;
-            self.sun_tex_pending = false;
-            return;
+            let changed = cached_view.is_some();
+            *cached_token = 0;
+            *cached_view = None;
+            *pending = false;
+            return changed;
         }
-        if token == self.sun_tex_token && !self.sun_tex_pending {
-            return;
+        if token == *cached_token && !*pending {
+            return false;
         }
         let Some(uri) = crate::lighting::sun_texture_uri(token) else {
-            self.sun_tex_token = token;
-            self.sun_tex_bg = None;
-            self.sun_tex_pending = false;
-            return;
+            let changed = cached_view.is_some();
+            *cached_token = token;
+            *cached_view = None;
+            *pending = false;
+            return changed;
         };
         let bytes = if let Some(b) = rustudio_core::assets::read_local_bytes(&uri, None) {
             Some(b)
@@ -6833,38 +6928,42 @@ impl Renderer {
             match rustudio_core::assets::public_prefetch(a.id) {
                 rustudio_core::assets::Fetch::Ready(b) => Some(b),
                 rustudio_core::assets::Fetch::Pending => {
-                    self.sun_tex_token = token;
-                    self.sun_tex_bg = None;
-                    self.sun_tex_pending = true;
-                    return;
+                    let changed = cached_view.is_some();
+                    *cached_token = token;
+                    *cached_view = None;
+                    *pending = true;
+                    return changed;
                 }
                 rustudio_core::assets::Fetch::Unavailable(_) => None,
             }
         } else {
             None
         };
-        self.sun_tex_token = token;
-        self.sun_tex_pending = false;
+        *cached_token = token;
+        *pending = false;
         let Some(bytes) = bytes else {
-            self.sun_tex_bg = None;
-            return;
+            let changed = cached_view.is_some();
+            *cached_view = None;
+            return changed;
         };
         let Ok(img) = rustudio_core::texture::decode(&bytes) else {
-            self.sun_tex_bg = None;
-            return;
+            let changed = cached_view.is_some();
+            *cached_view = None;
+            return changed;
         };
         let max_dim = device.limits().max_texture_dimension_2d;
         if img.width == 0 || img.height == 0 || img.width > max_dim || img.height > max_dim
             || img.pixels.len() != (img.width as usize) * (img.height as usize) * 4
         {
-            self.sun_tex_bg = None;
-            return;
+            let changed = cached_view.is_some();
+            *cached_view = None;
+            return changed;
         }
         let view = device
             .create_texture_with_data(
                 queue,
                 &wgpu::TextureDescriptor {
-                    label: Some("sun texture"),
+                    label: Some(label),
                     size: wgpu::Extent3d {
                         width: img.width,
                         height: img.height,
@@ -6881,13 +6980,36 @@ impl Renderer {
                 &img.pixels,
             )
             .create_view(&Default::default());
+        *cached_view = Some(view);
+        true
+    }
+
+    /// Loads or caches the GPU textures for `Sky.SunTextureId` (`@binding(0)`)
+    /// and `Sky.MoonTextureId` (`@binding(2)`) into a single `@group(1)` bind
+    /// group for `fs_sky`. Falls back cleanly to procedural discs when absent.
+    fn sync_celestial_textures(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, sun_token: u32, moon_token: u32) {
+        let sun_changed = Self::load_celestial_view(
+            device, queue, "sun texture", sun_token,
+            &mut self.sun_tex_token, &mut self.sun_tex_view, &mut self.sun_tex_pending,
+        );
+        let moon_changed = Self::load_celestial_view(
+            device, queue, "moon texture", moon_token,
+            &mut self.moon_tex_token, &mut self.moon_tex_view, &mut self.moon_tex_pending,
+        );
+        if !sun_changed && !moon_changed {
+            return;
+        }
+        if self.sun_tex_view.is_none() && self.moon_tex_view.is_none() {
+            self.sun_tex_bg = None;
+            return;
+        }
         self.sun_tex_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sun texture"),
+            label: Some("celestial textures"),
             layout: &self.tex_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
+                    resource: wgpu::BindingResource::TextureView(self.sun_tex_view.as_ref().unwrap_or(&self.black_view)),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -6895,7 +7017,7 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&self.black_view),
+                    resource: wgpu::BindingResource::TextureView(self.moon_tex_view.as_ref().unwrap_or(&self.black_view)),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -7260,9 +7382,15 @@ impl Renderer {
             if self.try_make_target(rs, size, 1) {
                 return;
             }
+        } else if self.try_make_target(rs, size, 1) {
+            return;
         }
         // Keep any existing valid target instead of overwriting it with invalid
-        // textures (which would turn the viewport permanently black).
+        // textures (which would turn the viewport permanently black), and
+        // restore its postfx targets/fallback bind group after `drop_targets()`.
+        if let Some(t) = self.target.as_ref() {
+            self.postfx.rebuild_targets(&rs.device, t.size, t.samples, &t.hdr_view, &t.depth);
+        }
     }
 
     fn try_make_target(&mut self, rs: &egui_wgpu::RenderState, size: [u32; 2], samples: u32) -> bool {
@@ -7471,18 +7599,16 @@ impl Renderer {
         tone_curve: Option<[f32; 5]>,
     ) {
         let Some(t) = self.target.as_ref().filter(|_| self.post_due) else { return };
-        // WorldGuiPass binds read-only storage buffers in the vertex stage
-        // (local lights + glass list). WebGL2 lacks VERTEX_STORAGE, so skip
-        // creating the pipeline there to avoid validation errors.
-        if !rs
+        // WorldGuiPass supports both storage-buffer and uniform-buffer paths
+        // (for WebGL2 / GLES3 without VERTEX_STORAGE), so ropes, beams, trails,
+        // particles, and world GUIs render everywhere.
+        let use_storage = rs
             .adapter
             .get_downlevel_capabilities()
             .flags
             .contains(wgpu::DownlevelFlags::VERTEX_STORAGE)
-            || rs.device.limits().max_storage_buffers_per_shader_stage < 3
-        {
-            return;
-        }
+            && rs.device.limits().max_storage_buffers_per_shader_stage >= 4
+            && self.caps.storage_buffers();
         let slot = sample_slot(t.samples);
         if self.extra_viewports.is_empty() {
             for (i, other) in self.world_gui.iter_mut().enumerate() {
@@ -7493,7 +7619,7 @@ impl Renderer {
         }
         let pass = self.world_gui[slot].get_or_insert_with(|| {
             crate::with_shader_stack(|| {
-                crate::world_gui::WorldGuiPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples)
+                crate::world_gui::WorldGuiPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples, use_storage)
             })
         });
         pass.font_texture_update = Some(font_texture_update);
@@ -7502,9 +7628,14 @@ impl Renderer {
         pass.lightgrid = self.gui_lightgrid;
         pass.sun_params = self.gui_sun_params;
         pass.sun_cascades = self.gui_sun;
-        // (effects light themselves from the frame's local lights)
-        pass.lights = self.lights_buf.clone();
-        pass.n_lights = self.gui_n_lights;
+        // (effects light themselves from the frame's local lights when the
+        // lights buffer binding kind matches WorldGuiPass's storage/uniform mode)
+        if use_storage == self.caps.storage_buffers() {
+            pass.lights = self.lights_buf.clone();
+            pass.n_lights = self.gui_n_lights;
+        } else {
+            pass.n_lights = 0;
+        }
         let encoder = self
             .post_encoder
             .get_or_insert_with(|| rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport post") }));
@@ -7727,7 +7858,7 @@ impl Renderer {
                 crate::highlight::HighlightPass::new(&rs.device, DISPLAY_FORMAT, DEPTH_FORMAT, t.samples, std::mem::size_of::<Vertex>() as u64)
             })
         });
-        let planes = frustum(self.last_cull_vp);
+        let planes = frustum_rel(self.last_view_proj);
         pass.scratch_insts.clear();
         pass.scratch_runs.clear();
         let mut work: Vec<crate::highlight::PreparedHighlight<'_>> = Vec::with_capacity(list.len().min(crate::highlight::MAX));
@@ -7751,7 +7882,7 @@ impl Renderer {
                     let Some(m) = self.meshes.get(ms) else { continue };
                     // Frustum-cull non-skinned parts so off-screen geometry of large
                     // models isn't uploaded or rasterized into the silhouette mask.
-                    if !m.storage && !sphere_visible(&planes, d.xf.pos, radius_of(d)) {
+                    if !m.storage && !sphere_visible_rel(&planes, self.last_cam_pos, d.xf.pos, radius_of(d)) {
                         continue;
                     }
                     if all_have_bounds {
@@ -7835,6 +7966,7 @@ impl Renderer {
             &t.depth,
             &t.display_view,
             self.last_view_proj,
+            self.last_cam_pos,
             &self.meshes,
             &work,
         );
@@ -7864,7 +7996,7 @@ impl Renderer {
         let pass = self.adorn[sample_slot(t.samples)].get_or_insert_with(|| {
             crate::with_shader_stack(|| crate::adorn::AdornPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples))
         });
-        pass.draw(&rs.device, &rs.queue, &t.depth, &t.display_view, self.last_view_proj, list);
+        pass.draw(&rs.device, &rs.queue, &t.depth, &t.display_view, self.last_view_proj, self.last_cam_pos, list);
         if self.pixel_probe.is_recording() {
             let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("pixel probe tap adorn"),
@@ -7961,6 +8093,7 @@ impl Renderer {
         // continuous across scene rebuilds, independently of lighting time.
         let mut globals = frame.globals;
         self.last_view_proj = Mat4::from_cols_array_2d(&frame.globals.view_proj);
+        self.last_cam_pos = Vec3::new(frame.globals.cam_pos[0], frame.globals.cam_pos[1], frame.globals.cam_pos[2]);
         self.last_cull_vp = frame.cull_view_proj;
         if std::env::var_os("RUSTUDIO_RENDER_DIAGNOSTICS").is_some() {
             static LAST: std::sync::Mutex<Option<[f32; 4]>> = std::sync::Mutex::new(None);
@@ -7996,8 +8129,13 @@ impl Renderer {
             writeln!(f,"{}",serde_json::json!({"frame":n,"shader_time":globals.cam_pos[3],"camera":globals.cam_pos,"spheres":globals.sun_sphere,"matrices":globals.sun_casc,"rects":globals.sun_rect,"viewport":size,"wall":self.material_epoch.elapsed().as_secs_f64()})).unwrap();
         }
         self.update_sky_env(queue, &mut globals);
-        self.sync_sun_texture(device, queue, frame.postfx.sun_texture_token);
-        globals.sun_disc_color[3] = if self.sun_tex_bg.is_some() && globals.sun_disc[3] > 0.0 {
+        self.sync_celestial_textures(device, queue, frame.postfx.sun_texture_token, frame.postfx.moon_texture_token);
+        globals.sun_disc_color[3] = if self.sun_tex_view.is_some() && globals.sun_disc[3] > 0.0 {
+            1.0
+        } else {
+            0.0
+        };
+        globals.moon_disc_color[3] = if self.moon_tex_view.is_some() && globals.moon_disc[3] > 0.0 {
             1.0
         } else {
             0.0
@@ -8036,7 +8174,8 @@ impl Renderer {
         self.sun_cache.invalidate(&dirty);
 
         let off = CullOff::now();
-        let planes = if off.frustum { [glam::Vec4::W; 5] } else { frustum(frame.cull_view_proj) };
+        let vp_rel = self.last_view_proj;
+        let planes = if off.frustum { [glam::Vec4::W; 5] } else { frustum_rel(vp_rel) };
         let tan_half_fov = (frame.fov_y * 0.5).tan();
         let mesh_lod_view = MeshLodView::new(cam, tan_half_fov);
         let scene_lod = |key: (usize, usize), instances: &[InstanceRaw]| {
@@ -8082,7 +8221,7 @@ impl Renderer {
             }
             let st_raw = &self.st.raw;
             self.occlusion.build(
-                frame.cull_view_proj,
+                vp_rel,
                 cam,
                 &planes,
                 draw_distance,
@@ -8092,7 +8231,7 @@ impl Renderer {
                 &dyn_occluders,
             );
         } else {
-            self.occlusion.build(frame.cull_view_proj, cam, &planes, draw_distance, &[], &[], |_| false, &[]);
+            self.occlusion.build(vp_rel, cam, &planes, draw_distance, &[], &[], |_| false, &[]);
         }
 
         let r_scope = rustudio_core::bench::scope("r_static_cull");
@@ -8106,7 +8245,7 @@ impl Renderer {
             }
         };
         for b in &self.st.batches {
-            if !box_visible(&planes, b.lo, b.hi) {
+            if !box_visible_rel(&planes, cam, b.lo, b.hi) {
                 stats.culled_batches += 1;
                 continue;
             }
@@ -8127,7 +8266,7 @@ impl Renderer {
             if n == 0 {
                 continue;
             }
-            let straddles_frustum = !box_inside(&planes, b.lo, b.hi);
+            let straddles_frustum = !box_inside_rel(&planes, cam, b.lo, b.hi);
             let straddles_dist = frame.quality.is_some() && {
                 let far = (cam - b.lo).abs().max((cam - b.hi).abs());
                 far.length_squared() > draw_distance * draw_distance
@@ -8143,7 +8282,7 @@ impl Renderer {
                     if keep && (straddles_frustum || straddles_dist) {
                         let centre = Vec3::new(raw.r0[3], raw.r1[3], raw.r2[3]);
                         let rad = self.st.radii[slot as usize];
-                        if straddles_frustum && !sphere_visible(&planes, centre, rad) {
+                        if straddles_frustum && !sphere_visible_rel(&planes, cam, centre, rad) {
                             keep = false;
                         } else if straddles_dist {
                             let limit = draw_distance + rad;
@@ -8207,12 +8346,18 @@ impl Renderer {
         let shadow_opaque = &mut scratch.shadow_opaque;
         let shadow_cutout = &mut scratch.shadow_cutout;
         let shadow_cull = frame.quality.unwrap_or(crate::quality::Profile::at(21)).shadow_cull_texels();
-        // Each cascade's caster box and its smallest caster radius (studs).
-        let cascade_reach: Vec<([glam::Vec4; 5], f32)> = if frame.shadows {
+        // Each cascade's caster box (cascade-relative) and its smallest caster radius (studs).
+        let cascade_reach: Vec<([glam::Vec4; 5], Vec3, f32)> = if frame.shadows {
             frame
                 .sun_cascades
                 .iter()
-                .map(|c| (frustum(c.caster_view_proj()), shadow_cull * 2.0 * c.radius / c.tile.min(SHADOW_SIZE).max(1) as f32))
+                .map(|c| {
+                    (
+                        frustum(c.caster_view_proj_rel()),
+                        c.centre,
+                        shadow_cull * 2.0 * c.radius / c.tile.min(SHADOW_SIZE).max(1) as f32,
+                    )
+                })
                 .collect()
         } else {
             Vec::new()
@@ -8236,13 +8381,17 @@ impl Renderer {
         // 2000 studs along the light against the camera's planes].
         let sweep = frame.sun_cascades[0].travel * rustudio_core::mech::SUN_SHADOW_SWEEP;
         let shadow_in_view = |c: Vec3, r: f32| {
+            let rel = c - cam;
             planes.iter().all(|p| {
                 let n = p.truncate();
-                n.dot(c).max(n.dot(c + sweep)) + p.w >= -r
+                n.dot(rel).max(n.dot(rel + sweep)) + p.w >= -r
             })
         };
         let casts_into = |c: Vec3, r: f32| {
-            (shadow_in_view(c, r) && cascade_reach.iter().any(|(p, r_min)| r >= *r_min && sphere_visible(p, c, r)))
+            (shadow_in_view(c, r)
+                && cascade_reach
+                    .iter()
+                    .any(|(p, centre, r_min)| r >= *r_min && sphere_visible_rel(p, *centre, c, r)))
                 || lit_reach.iter().any(|(p, reach)| (c - *p).length() <= reach + r)
         };
         // Terrain water's whole box is in view (its pieces may all be culled):
@@ -8261,7 +8410,7 @@ impl Renderer {
                 if !shows(d) {
                     continue;
                 }
-                let in_view = sphere_visible(&planes, d.xf.pos, rad);
+                let in_view = sphere_visible_rel(&planes, cam, d.xf.pos, rad);
                 let dist = (d.xf.pos - cam).length();
                 if !in_view || dist - rad > draw_distance || rad < lod_k * (dist - rad).max(0.0) {
                     stats.lod_skipped += usize::from(in_view);
@@ -8283,7 +8432,7 @@ impl Renderer {
                         let c = d.xf.pos + d.xf.rot * ((lo + hi) * 0.5 * d.size);
                         let half = (hi - lo) * 0.5 * d.size;
                         let rad_p = half.length();
-                        if !sphere_visible(&planes, c, rad_p) {
+                        if !sphere_visible_rel(&planes, cam, c, rad_p) {
                             return true;
                         }
                         if self.occlusion.is_active() {
@@ -8500,8 +8649,8 @@ impl Renderer {
                 if sun_due[ci] {
                     continue;
                 }
-                if let Some((planes, r_min)) = cascade_reach.get(ci) {
-                    if dyn_dirty.iter().any(|&(c, r)| r >= *r_min && sphere_visible(planes, c, r)) {
+                if let Some((c_planes, centre, r_min)) = cascade_reach.get(ci) {
+                    if dyn_dirty.iter().any(|&(c, r)| r >= *r_min && sphere_visible_rel(c_planes, *centre, c, r)) {
                         sun_due[ci] = true;
                         self.sun.mark_drawn(ci, &frame.sun_cascades[ci], scene_gen);
                     }
@@ -8617,7 +8766,8 @@ impl Renderer {
             }
             // Casters: static opaque cells that can reach the cascade's box
             // (trimmed like the view), plus this frame's moving opaque parts.
-            let sp = frustum(cascade.caster_view_proj());
+            let sp = frustum(cascade.caster_view_proj_rel());
+            let c_origin = cascade.centre;
             // This frame's moving casters that can reach the cascade's box
             // and cover enough of its texels (a skinned mesh's vertices can
             // leave its box: kept), whether the view drew them or not. Each
@@ -8625,12 +8775,12 @@ impl Renderer {
             // (in a crowded scene twice as many shadow draws as view draws).
             // Cutout instances follow the opaque ones in instance_buf, the
             // shadow-only ones the water.
-            let r_min = cascade_reach.get(ci).map_or(0.0, |c| c.1);
+            let r_min = cascade_reach.get(ci).map_or(0.0, |c| c.2);
             let moving = |list: &[((usize, usize), InstanceRaw, f32)], base: u32| {
                 let mut ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
                 for (i, (key, raw, rad)) in list.iter().enumerate() {
                     let (centre, rad) = raw_sphere(raw, *rad);
-                    if (rad < r_min || !sphere_visible(&sp, centre, rad)) && !self.meshes.get(key.0).is_some_and(|m| m.storage) {
+                    if (rad < r_min || !sphere_visible_rel(&sp, c_origin, centre, rad)) && !self.meshes.get(key.0).is_some_and(|m| m.storage) {
                         continue;
                     }
                     let at = base + i as u32;
@@ -8655,7 +8805,7 @@ impl Renderer {
             // them; at High and Medium the camera, as before.
             let trim_from = if ci > 0 && low_detail { cascade.centre } else { cam };
             for b in self.st.batches.iter().filter(|b| b.pass == Pass::Opaque || b.pass == Pass::Cutout) {
-                if !box_visible(&sp, b.lo, b.hi) {
+                if !box_visible_rel(&sp, c_origin, b.lo, b.hi) {
                     continue;
                 }
                 let r_min = lod_k * box_distance(trim_from, b.lo, b.hi) * rustudio_core::mech::SHADOW_LOD_SCALE;
@@ -8716,7 +8866,7 @@ impl Renderer {
                     Box::new(self.terrain_grass.values())
                 };
                 for c in chunks {
-                    if !box_visible(&sp, c.lo, c.hi) {
+                    if !box_visible_rel(&sp, c_origin, c.lo, c.hi) {
                         continue;
                     }
                     if c.grass_ranges.is_empty() {
@@ -8727,7 +8877,7 @@ impl Renderer {
                     } else {
                         let mut bound = false;
                         for range in &c.grass_ranges {
-                            if !box_visible(&sp, range.lo, range.hi) {
+                            if !box_visible_rel(&sp, c_origin, range.lo, range.hi) {
                                 continue;
                             }
                             let count = range.count_scaled(cascade.centre, grass_radius_scale);
@@ -8752,7 +8902,7 @@ impl Renderer {
                 let mut clip = Vec::<[f32;4]>::new();
                 let mut chunks = Vec::new();
                 for (key,c) in &self.terrain_chunks {
-                    if box_visible(&sp,c.lo,c.hi) {
+                    if box_visible_rel(&sp, c_origin, c.lo, c.hi) {
                         chunks.push((*key,c.count));
                         clip.extend(c.diagnostic_positions.iter().map(|p| (vp * Vec3::from(*p).extend(1.0)).to_array()));
                     }
@@ -8927,7 +9077,7 @@ impl Renderer {
             let wants: Vec<(f32, f32)> = lits
                 .iter()
                 .map(|l| {
-                    let depth = (frame.cull_view_proj * l.pos.extend(1.0)).w;
+                    let depth = (vp_rel * (l.pos - cam).extend(1.0)).w;
                     let proj = if depth > 0.0 { l.reach / (depth * tan_half_fov.max(1e-3)) } else { 1.0 };
                     (self.lshadow.sizes[l.slot].update(proj), (l.pos - cam).length())
                 })
@@ -9052,7 +9202,11 @@ impl Renderer {
                 }
             }
             let statics_gen = self.caster_gen.wrapping_sub(self.caster_flushes);
-            let budget = crate::lshadow::updates_per_frame(frame.quality.map_or(21, |p| p.level()));
+            let budget = if frame.immediate_shadows {
+                inputs.len().max(1)
+            } else {
+                crate::lshadow::updates_per_frame(frame.quality.map_or(21, |p| p.level()))
+            };
             let now = lshadow_clock();
             let updates = self.lshadow.planner.plan(&inputs, statics_gen, budget, now);
             // The lights redrawn in a new place take it; the others give
@@ -9103,7 +9257,15 @@ impl Renderer {
                 slots_changed = true;
             }
             for (l, place) in lits.iter().zip(&places) {
-                let fade = if place.is_some() { self.lshadow.planner.fade(l.slot, now) } else { 0.0 };
+                let fade = if place.is_some() {
+                    if frame.immediate_shadows {
+                        if self.lshadow.planner.is_drawn(l.slot) { 1.0 } else { 0.0 }
+                    } else {
+                        self.lshadow.planner.fade(l.slot, now)
+                    }
+                } else {
+                    0.0
+                };
                 let at = l.slot * LSHADOW_SLOT_FLOATS + 100;
                 if self.lshadow.slot_data[at] != fade {
                     self.lshadow.slot_data[at] = fade;
@@ -9331,7 +9493,7 @@ impl Renderer {
             .filter_map(|c| {
                 let lo = c.lo - wave_pad;
                 let hi = c.hi + wave_pad;
-                if !box_visible(&planes, lo, hi) {
+                if !box_visible_rel(&planes, cam, lo, hi) {
                     return None;
                 }
                 let dist = box_distance(cam, lo, hi);
@@ -9424,15 +9586,14 @@ impl Renderer {
                     let fov = std::f32::consts::FRAC_PI_2;
                     let reverse = Mat4::perspective_rh(fov, 1.0, env_probe_gpu::FAR, rustudio_core::mech::NEAR);
                     let ordinary = Mat4::perspective_rh(fov, 1.0, rustudio_core::mech::NEAR, env_probe_gpu::FAR);
-                    let view = Mat4::look_to_rh(centre, fwd, up);
                     let view_rel = Mat4::look_to_rh(Vec3::ZERO, fwd, up);
                     let mut pg = globals;
-                    pg.view_proj = (reverse * view).to_cols_array_2d();
+                    pg.view_proj = (reverse.as_dmat4() * view_rel.as_dmat4()).as_mat4().to_cols_array_2d();
                     pg.inv_view_proj = (ordinary.as_dmat4() * view_rel.as_dmat4()).inverse().as_mat4().to_cols_array_2d();
                     pg.cam_pos = [centre.x, centre.y, centre.z, globals.cam_pos[3]];
                     pg.env_spec[3] = 0.0;
                     queue.write_buffer(&self.probe.globals_buf, 0, bytemuck::bytes_of(&pg));
-                    let face_planes = frustum(ordinary * view);
+                    let face_planes = frustum((ordinary.as_dmat4() * view_rel.as_dmat4()).as_mat4());
                     {
                         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("env probe face"),
@@ -9451,14 +9612,14 @@ impl Renderer {
                         unbind();
                         pass.set_vertex_buffer(1, self.static_buf.slice(..));
                         for b in self.st.batches.iter().filter(|b| b.pass == Pass::Opaque) {
-                            if !box_visible(&face_planes, b.lo, b.hi) {
+                            if !box_visible_rel(&face_planes, centre, b.lo, b.hi) {
                                 continue;
                             }
                             pass.set_pipeline(if self.culls_back(b.key.0) { pv.linear_opaque(device) } else { pv.linear_opaque_two_sided(device) });
                             draw_uncounted(&mut pass, b.key, b.start..b.start + b.count, 0);
                         }
                         for b in self.st.batches.iter().filter(|b| b.pass == Pass::Cutout) {
-                            if !box_visible(&face_planes, b.lo, b.hi) {
+                            if !box_visible_rel(&face_planes, centre, b.lo, b.hi) {
                                 continue;
                             }
                             pass.set_pipeline(if self.culls_back(b.key.0) { pv.linear_cutout(device) } else { pv.linear_cutout_two_sided(device) });
@@ -9477,7 +9638,7 @@ impl Renderer {
                             pass.set_pipeline(pv.linear_terrain(device));
                             pass.set_bind_group(1, &self.terrain_bg, &[]);
                             for c in self.terrain_chunks.values().chain(self.terrain_lod_chunks.values()) {
-                                if box_visible(&face_planes, c.lo, c.hi) {
+                                if box_visible_rel(&face_planes, centre, c.lo, c.hi) {
                                     pass.set_vertex_buffer(0, c.vbuf.slice(..));
                                     pass.draw(0..c.count, 0..1);
                                 }
@@ -9723,7 +9884,7 @@ impl Renderer {
                         .values()
                         .chain(self.terrain_lod_chunks.values())
                         .filter_map(|c| {
-                            if !box_visible(&planes, c.lo, c.hi) {
+                            if !box_visible_rel(&planes, cam, c.lo, c.hi) {
                                 return None;
                             }
                             let dist = box_distance(cam, c.lo, c.hi);
@@ -9755,7 +9916,7 @@ impl Renderer {
                         .terrain_grass
                         .values()
                         .filter_map(|c| {
-                            if !box_visible(&planes, c.lo, c.hi) {
+                            if !box_visible_rel(&planes, cam, c.lo, c.hi) {
                                 return None;
                             }
                             let dist = box_distance(cam, c.lo, c.hi);
@@ -9778,7 +9939,7 @@ impl Renderer {
                         } else {
                             let mut bound = false;
                             for range in &c.grass_ranges {
-                                if !box_visible(&planes, range.lo, range.hi) {
+                                if !box_visible_rel(&planes, cam, range.lo, range.hi) {
                                     continue;
                                 }
                                 let count = range.count_scaled(camera, grass_radius_scale);
@@ -11050,8 +11211,12 @@ impl Renderer {
             need_rebind = true;
         }
         self.sun_tex_bg = None;
+        self.sun_tex_view = None;
         self.sun_tex_token = 0;
         self.sun_tex_pending = false;
+        self.moon_tex_view = None;
+        self.moon_tex_token = 0;
+        self.moon_tex_pending = false;
 
         if need_rebind {
             self.rebind_globals(device);
@@ -12206,7 +12371,7 @@ mod gles_shader_tests {
     use super::*;
     use wgpu::naga;
 
-    fn compile_gles300(wgsl: &str, stage: naga::ShaderStage, entry: &str) -> String {
+    fn compile_gles(wgsl: &str, stage: naga::ShaderStage, entry: &str, version: u16) -> String {
         let module = naga::front::wgsl::parse_str(wgsl)
             .unwrap_or_else(|e| panic!("WGSL parse failed for {entry}: {}", e.emit_to_string(wgsl)));
         let info = naga::valid::Validator::new(
@@ -12224,7 +12389,7 @@ mod gles_shader_tests {
         .unwrap_or_else(|e| panic!("override resolution failed for {entry}: {e:?}"));
         let mut glsl = String::new();
         let opts = naga::back::glsl::Options {
-            version: naga::back::glsl::Version::new_gles(300),
+            version: naga::back::glsl::Version::new_gles(version),
             ..Default::default()
         };
         let pipe = naga::back::glsl::PipelineOptions {
@@ -12240,10 +12405,10 @@ mod gles_shader_tests {
             &pipe,
             naga::proc::BoundsCheckPolicies::default(),
         )
-        .unwrap_or_else(|e| panic!("GLSL writer init failed for {entry}: {e:?}"));
+        .unwrap_or_else(|e| panic!("GLSL ES {version} writer init failed for {entry}: {e:?}"));
         writer
             .write()
-            .unwrap_or_else(|e| panic!("GLSL write failed for {entry}: {e:?}"));
+            .unwrap_or_else(|e| panic!("GLSL ES {version} write failed for {entry}: {e:?}"));
         glsl
     }
 
@@ -12258,89 +12423,239 @@ mod gles_shader_tests {
 
     #[test]
     fn tight_bindings_fragment_shaders_fit_powervr_13_units() {
-        let src = shader_source(true, true, false, false)
-            .replace("const VIEWPORT_SAMPLES: i32 = 4;", "const VIEWPORT_SAMPLES: i32 = 1;");
-        let gl_src = crate::gpu_caps::gl_shader(&single_sample_shader(src))
-            .replace(
-                "f32(textureNumLevels(sky_tex))",
-                "(floor(log2(max(f32(textureDimensions(sky_tex).x), 1.0))) + 1.0)",
-            )
-            .replace(
-                "f32(textureNumLevels(indoor_tex))",
-                "(floor(log2(max(f32(textureDimensions(indoor_tex).x), 1.0))) + 1.0)",
-            );
-        for entry in [
-            "fs_part",
-            "fs_part_enc",
-            "fs_part_cutout_test",
-            "fs_part_opaque_low",
-            "fs_part_opaque_shadowed",
-            "fs_decal_low_enc",
-            "fs_decal_low_shadowed_enc",
-            "fs_terrain",
-            "fs_terrain_enc",
-            "fs_grass",
-            "fs_water",
-            "fs_sky",
-            "fs_post",
-            "fs_ssao_down",
-            "fs_ssao",
-            "fs_ssao_blur_x",
-            "fs_ssao_blur_y",
-            "fs_ssao_apply",
-        ] {
-            let glsl = compile_gles300(&gl_src, naga::ShaderStage::Fragment, entry);
-            let n = count_samplers(&glsl);
-            assert!(
-                n <= 13,
-                "tight GLES fragment shader `{entry}` uses {n} texture image units (> 13 PowerVR limit)"
-            );
-            // Guard against ARM Mali GLSL ES 3.00 `S0032: no default precision defined for variable 'vec4[4]'`
-            // on non-const local vector arrays (top-level `const` tables compile cleanly on Mali).
-            for line in glsl.lines() {
-                let t = line.trim();
-                if t.starts_with("const ") {
-                    continue;
-                }
+        // Test both GLES 3.00 (no SSBOs) and GLES 3.20 (SSBOs enabled, e.g.
+        // PowerVR Rogue GE8320 OpenGL ES 3.2) using `gl_shader` directly so
+        // any missing GLES rewrite (such as `textureNumLevels`) fails here.
+        for (storage_lights, gles_ver) in [(false, 300u16), (true, 320u16)] {
+            let src = shader_source(true, true, storage_lights, false)
+                .replace("const VIEWPORT_SAMPLES: i32 = 4;", "const VIEWPORT_SAMPLES: i32 = 1;");
+            let gl_src = crate::gpu_caps::gl_shader(&single_sample_shader(src));
+            for entry in [
+                "fs_part",
+                "fs_part_enc",
+                "fs_part_cutout_test",
+                "fs_part_opaque_low",
+                "fs_part_opaque_shadowed",
+                "fs_decal_low_enc",
+                "fs_decal_low_shadowed_enc",
+                "fs_terrain",
+                "fs_terrain_enc",
+                "fs_grass",
+                "fs_water",
+                "fs_sky",
+                "fs_post",
+                "fs_ssao_down",
+                "fs_ssao",
+                "fs_ssao_blur_x",
+                "fs_ssao_blur_y",
+                "fs_ssao_apply",
+            ] {
+                let glsl = compile_gles(&gl_src, naga::ShaderStage::Fragment, entry, gles_ver);
+                let n = count_samplers(&glsl);
                 assert!(
-                    !t.contains("vec4[") && !t.contains("vec3[") && !t.contains("vec2["),
-                    "fragment shader `{entry}` emitted non-const GLES vec array that triggers Mali S0032: {t}"
+                    n <= 13,
+                    "tight GLES {gles_ver} fragment shader `{entry}` (storage={storage_lights}) uses {n} texture image units (> 13 PowerVR limit)"
                 );
+                // Guard against ARM Mali GLSL ES 3.00 `S0032: no default precision defined for variable 'vec4[4]'`
+                // on non-const local vector arrays (top-level `const` tables compile cleanly on Mali).
+                for line in glsl.lines() {
+                    let t = line.trim();
+                    if t.starts_with("const ") {
+                        continue;
+                    }
+                    assert!(
+                        !t.contains("vec4[") && !t.contains("vec3[") && !t.contains("vec2["),
+                        "fragment shader `{entry}` emitted non-const GLES vec array that triggers Mali S0032: {t}"
+                    );
+                    assert!(
+                        !t.starts_with("invariant "),
+                        "fragment shader `{entry}` emitted illegal GLES `invariant` input qualifier: {t}"
+                    );
+                }
+            }
+            for entry in [
+                "vs_part",
+                "vs_terrain",
+                "vs_grass",
+                "vs_water",
+                "vs_sky",
+                "vs_post",
+                "vs_line",
+            ] {
+                let glsl = compile_gles(&gl_src, naga::ShaderStage::Vertex, entry, gles_ver);
+                assert!(!glsl.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn gles320_shaders_pass_glslang_validator() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        if Command::new("glslangValidator").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_err() {
+            return;
+        }
+        let check = |label: &str, stage: naga::ShaderStage, glsl: &str| {
+            let ext = match stage {
+                naga::ShaderStage::Vertex => "vert",
+                naga::ShaderStage::Fragment => "frag",
+                naga::ShaderStage::Compute => "comp",
+                _ => unreachable!(),
+            };
+            let mut child = Command::new("glslangValidator")
+                .args(["--stdin", "-S", ext])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn glslangValidator");
+            child.stdin.as_mut().unwrap().write_all(glsl.as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            if !out.status.success() {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                panic!("glslangValidator failed for {label} ({ext}):\n{stdout}\n{stderr}\n--- GLSL ---\n{glsl}");
+            }
+        };
+        for (storage_lights, gles_ver) in [(false, 300u16), (true, 320u16)] {
+            let src = shader_source(true, true, storage_lights, false)
+                .replace("const VIEWPORT_SAMPLES: i32 = 4;", "const VIEWPORT_SAMPLES: i32 = 1;");
+            let gl_src = crate::gpu_caps::gl_shader(&single_sample_shader(src));
+            for entry in ["vs_part", "vs_terrain", "vs_grass", "vs_water", "vs_sky", "vs_post", "vs_line"] {
+                let glsl = compile_gles(&gl_src, naga::ShaderStage::Vertex, entry, gles_ver);
+                check(&format!("shader.wgsl:{entry} (ES {gles_ver}, ssbo={storage_lights})"), naga::ShaderStage::Vertex, &glsl);
+            }
+            for entry in [
+                "fs_part",
+                "fs_part_enc",
+                "fs_part_cutout_test",
+                "fs_part_opaque_low",
+                "fs_part_opaque_shadowed",
+                "fs_decal_low_enc",
+                "fs_decal_low_shadowed_enc",
+                "fs_terrain",
+                "fs_terrain_enc",
+                "fs_grass",
+                "fs_water",
+                "fs_sky",
+                "fs_post",
+                "fs_line",
+                "fs_ssao_down",
+                "fs_ssao",
+                "fs_ssao_blur_x",
+                "fs_ssao_blur_y",
+                "fs_ssao_apply",
+            ] {
+                let glsl = compile_gles(&gl_src, naga::ShaderStage::Fragment, entry, gles_ver);
+                check(&format!("shader.wgsl:{entry} (ES {gles_ver}, ssbo={storage_lights})"), naga::ShaderStage::Fragment, &glsl);
+            }
+        }
+        let postfx_src = crate::gpu_caps::gl_shader(include_str!("postfx.wgsl"));
+        for gles_ver in [300u16, 320u16] {
+            check(&format!("postfx:vs_post (ES {gles_ver})"), naga::ShaderStage::Vertex, &compile_gles(&postfx_src, naga::ShaderStage::Vertex, "vs_post", gles_ver));
+            for entry in ["fs_bloom_extract", "fs_bloom_down", "fs_bloom_up", "fs_sunrays_march", "fs_sunrays_radial", "fs_blur_down", "fs_fx_composite", "fs_blur_1d", "fs_dof_cheap", "fs_dof_down_v", "fs_dof_coc_filter", "fs_dof_edge_fatten", "fs_dof_fixup_coc", "fs_dof_bokeh_far", "fs_dof_bokeh_near", "fs_dof_tent", "fs_image_process"] {
+                check(&format!("postfx:{entry} (ES {gles_ver})"), naga::ShaderStage::Fragment, &compile_gles(&postfx_src, naga::ShaderStage::Fragment, entry, gles_ver));
+            }
+            let combined = format!("{}\n{}", include_str!("postfx.wgsl"), include_str!("postfx_depth.wgsl"))
+                .replace("texture_depth_multisampled_2d", "texture_depth_2d");
+            let depth_src = crate::gpu_caps::gl_shader(&combined);
+            for entry in ["fs_sunrays_depth", "fs_dof_cheap_prep", "fs_dof_far_down_h", "fs_dof_near_down_h", "fs_dof_resolve_far", "fs_dof_resolve_near"] {
+                check(&format!("postfx_depth:{entry} (ES {gles_ver})"), naga::ShaderStage::Fragment, &compile_gles(&depth_src, naga::ShaderStage::Fragment, entry, gles_ver));
+            }
+            let base = single_sample_shader(
+                shader_source(true, true, gles_ver >= 320, false)
+                    .replace("const VIEWPORT_SAMPLES: i32 = 4;", "const VIEWPORT_SAMPLES: i32 = 1;"),
+            );
+            let clouds_src = crate::gpu_caps::gl_shader(
+                &format!("{base}\n{}", include_str!("clouds.wgsl"))
+                    .replace("texture_depth_multisampled_2d", "texture_depth_2d"),
+            );
+            for (stage, entry) in [
+                (naga::ShaderStage::Vertex, "vs_clouds"),
+                (naga::ShaderStage::Fragment, "fs_clouds_bsm"),
+                (naga::ShaderStage::Fragment, "fs_clouds_cover"),
+                (naga::ShaderStage::Fragment, "fs_clouds_wind"),
+                (naga::ShaderStage::Fragment, "fs_clouds_up"),
+                (naga::ShaderStage::Fragment, "fs_clouds_sky"),
+            ] {
+                check(&format!("clouds:{entry} (ES {gles_ver})"), stage, &compile_gles(&clouds_src, stage, entry, gles_ver));
+            }
+            let ff_src = crate::gpu_caps::gl_shader(&crate::forcefield::shader_source(1));
+            for (stage, entry) in [
+                (naga::ShaderStage::Vertex, "vs_shell"),
+                (naga::ShaderStage::Fragment, "fs_shell"),
+                (naga::ShaderStage::Vertex, "vs_vortex"),
+                (naga::ShaderStage::Fragment, "fs_vortex"),
+                (naga::ShaderStage::Vertex, "vs_sparkle"),
+                (naga::ShaderStage::Fragment, "fs_sparkle"),
+            ] {
+                check(&format!("forcefield:{entry} (ES {gles_ver})"), stage, &compile_gles(&ff_src, stage, entry, gles_ver));
             }
         }
     }
 
     #[test]
     fn postfx_gles300_no_mali_s0032_vec_arrays() {
-        let src = include_str!("postfx.wgsl");
-        for entry in [
-            "fs_bloom_extract",
-            "fs_bloom_down",
-            "fs_bloom_up",
-            "fs_sunrays_march",
-            "fs_sunrays_radial",
-            "fs_blur_down",
-            "fs_fx_composite",
-            "fs_blur_1d",
-            "fs_dof_cheap",
-            "fs_dof_down_v",
-            "fs_dof_coc_filter",
-            "fs_dof_edge_fatten",
-            "fs_dof_fixup_coc",
-            "fs_dof_bokeh_far",
-            "fs_dof_bokeh_near",
-            "fs_dof_tent",
-            "fs_image_process",
-        ] {
-            let glsl = compile_gles300(src, naga::ShaderStage::Fragment, entry);
-            assert!(!glsl.is_empty());
-            if entry == "fs_dof_fixup_coc" {
-                for line in glsl.lines() {
-                    assert!(
-                        !line.contains("vec2[4]"),
-                        "fs_dof_fixup_coc still emitted vec2[4]: {line}"
-                    );
+        let src = crate::gpu_caps::gl_shader(include_str!("postfx.wgsl"));
+        for gles_ver in [300u16, 320u16] {
+            let vs = compile_gles(&src, naga::ShaderStage::Vertex, "vs_post", gles_ver);
+            for line in vs.lines() {
+                let t = line.trim();
+                if t.starts_with("const ") {
+                    continue;
                 }
+                assert!(
+                    !t.contains("vec2["),
+                    "vs_post emitted non-const vec2 array on GLES {gles_ver}: {t}"
+                );
+            }
+            for entry in [
+                "fs_bloom_extract",
+                "fs_bloom_down",
+                "fs_bloom_up",
+                "fs_sunrays_march",
+                "fs_sunrays_radial",
+                "fs_blur_down",
+                "fs_fx_composite",
+                "fs_blur_1d",
+                "fs_dof_cheap",
+                "fs_dof_down_v",
+                "fs_dof_coc_filter",
+                "fs_dof_edge_fatten",
+                "fs_dof_fixup_coc",
+                "fs_dof_bokeh_far",
+                "fs_dof_bokeh_near",
+                "fs_dof_tent",
+                "fs_image_process",
+            ] {
+                let glsl = compile_gles(&src, naga::ShaderStage::Fragment, entry, gles_ver);
+                assert!(!glsl.is_empty());
+                if entry == "fs_dof_fixup_coc" {
+                    for line in glsl.lines() {
+                        assert!(
+                            !line.contains("vec2[4]"),
+                            "fs_dof_fixup_coc still emitted vec2[4]: {line}"
+                        );
+                    }
+                }
+            }
+            let combined = format!(
+                "{}\n{}",
+                include_str!("postfx.wgsl"),
+                include_str!("postfx_depth.wgsl")
+            )
+            .replace("texture_depth_multisampled_2d", "texture_depth_2d");
+            let depth_src = crate::gpu_caps::gl_shader(&combined);
+            for entry in [
+                "fs_sunrays_depth",
+                "fs_dof_cheap_prep",
+                "fs_dof_far_down_h",
+                "fs_dof_near_down_h",
+                "fs_dof_resolve_far",
+                "fs_dof_resolve_near",
+            ] {
+                let glsl = compile_gles(&depth_src, naga::ShaderStage::Fragment, entry, gles_ver);
+                assert!(!glsl.is_empty());
             }
         }
     }

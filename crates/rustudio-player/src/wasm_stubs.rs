@@ -582,6 +582,7 @@ pub mod play_worker {
         pub(crate) chat_on: bool,
         pub(crate) topbar_inset: Option<rustudio_engine::ltypes::LRect>,
         pub(crate) backpack_on: bool,
+        pub(crate) emotes_on: bool,
         pub(crate) hotbar: Vec<(String, String, bool)>,
         pub(crate) status: String,
         pub(crate) settings: Option<crate::play::game::game_menu::MenuSettings>,
@@ -600,6 +601,7 @@ pub mod play_worker {
         ) -> Option<R> {
             None
         }
+        pub(crate) fn begin_close_worker(&mut self) {}
         pub(crate) fn stop_play_worker(&mut self) {}
         pub(crate) fn show_worker_target(
             &mut self,

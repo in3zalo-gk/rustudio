@@ -1122,10 +1122,22 @@ impl LEnumItem {
         }
     }
 
-    /// All items of an enum, sorted by value.
+    /// All items of an enum, sorted by value (reflection database merged with
+    /// any newer items from `api-dump.json`, e.g. `Enum.AssetType.SpawnEffect`).
     pub fn items(enum_type: &str) -> Option<Vec<(String, u32)>> {
         let mut v: Vec<(String, u32)> = match doc::db().enums.get(enum_type) {
-            Some(e) => e.items.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            Some(e) => {
+                let mut out: Vec<(String, u32)> =
+                    e.items.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+                if let Some(extra) = Self::dump_items(enum_type) {
+                    for (n, val) in extra {
+                        if !out.iter().any(|(existing, _)| existing == n) {
+                            out.push((n.clone(), *val));
+                        }
+                    }
+                }
+                out
+            }
             None => Self::dump_items(enum_type)?.clone(),
         };
         v.sort_by_key(|(_, v)| *v);
@@ -3956,7 +3968,7 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
         lua.create_function(|_, (lo, hi): (f32, Option<f32>)| {
             let hi = hi.unwrap_or(lo);
             if hi < lo {
-                return Err(rt_err("NumberRange: invalid range (max must be >= min)"));
+                return Err(rt_err("NumberRange: invalid range"));
             }
             Ok(LNumberRange { min: lo, max: hi })
         })?,

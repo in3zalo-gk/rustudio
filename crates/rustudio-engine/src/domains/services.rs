@@ -2253,23 +2253,7 @@ pub mod perf {
     }
 
     fn xfer_bytes(x: &crate::runtime::Xfer) -> u64 {
-        use crate::runtime::Xfer as X;
-        match x {
-            X::Nil => 1,
-            X::Bool(_) => 2,
-            X::Num(_) => 9,
-            X::Str(s) => s.len() as u64 + 3,
-            X::Buffer(b) => b.len() as u64 + 5,
-            X::Table(t) => 3 + t.iter().map(|(k, v)| xfer_bytes(k) + xfer_bytes(v)).sum::<u64>(),
-            X::Inst(_) => 5,
-            X::V3(_) => 13,
-            X::V2(_) => 9,
-            X::CF(_) => 14,
-            X::C3(_) => 13,
-            X::Brick(_) | X::EnumItem(_) => 5,
-            X::UDim(_) => 9,
-            X::UDim2(_) => 17,
-        }
+        crate::runtime::wire_xfer_bytes(x) as u64
     }
 
     /// Remote calls crossing between the session's DataModels: the remote's

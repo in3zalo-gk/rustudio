@@ -57,9 +57,9 @@ local before={}
 for k,v in pairs(M) do before[k]=v end
 if Instance then
     local new=Instance.new
-    Instance.new=function(class,...)
-        if class=='RealtimeMedia' then error("The current thread cannot create 'RealtimeMedia' (lacking capability InternalTest)",0) end
-        return new(class,...)
+    Instance.new=function(...)
+        if select('#',...) >= 1 and (...)=='RealtimeMedia' then error("The current thread cannot create 'RealtimeMedia' (lacking capability InternalTest)",0) end
+        return new(...)
     end
 end
 local function disabled(message,yielding)

@@ -432,7 +432,12 @@ pub fn sync_android_keyboard(ctx: &eframe::egui::Context) {
     }
 }
 
-pub fn keep_keyboard_alive() {}
+pub fn keep_keyboard_alive() {
+    #[cfg(target_os = "android")]
+    {
+        rustudio_core::android_ffi::reset_ime_composition();
+    }
+}
 pub fn show_keyboard_now() {
     #[cfg(target_os = "ios")]
     {
@@ -535,7 +540,7 @@ pub fn sync_web_text_rects(single_tap: &[[f32; 4]], double_tap: &[[f32; 4]]) {
 }
 
 pub fn set_orientation(mode: u8) {
-    let clamped = mode.min(2);
+    let clamped = mode.min(3);
     ORIENTATION_MODE.store(clamped, Ordering::Relaxed);
     #[cfg(target_os = "ios")]
     rustudio_core::ios_ffi::set_orientation(clamped);
@@ -551,6 +556,7 @@ pub fn orientation_label(mode: u8) -> &'static str {
     match mode {
         1 => "Landscape",
         2 => "Portrait",
+        3 => "Locked",
         _ => "Auto",
     }
 }
@@ -606,6 +612,22 @@ pub fn clipboard_set(text: &str) {
                 }
             }
         }
+    }
+}
+
+/// Non-blocking check for whether Paste actions should appear enabled.
+/// Never invokes interactive browser prompts (`window.prompt`) on `wasm32`.
+pub fn has_clipboard_text() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // On Web, reading the system clipboard synchronously is impossible
+        // without opening a modal `window.prompt`; keep Paste buttons enabled
+        // so only an explicit user Paste click triggers `__rswPromptPaste`.
+        return true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        clipboard_get().is_some()
     }
 }
 

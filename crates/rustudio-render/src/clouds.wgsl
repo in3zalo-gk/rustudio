@@ -65,13 +65,13 @@ fn cl_ray(px: vec2<f32>, size: vec2<f32>) -> vec3<f32> {
 }
 
 /// Distances (km) along `dir` from the camera to the spheres of radius² `r2`
-/// about the planet's centre (971 km below y = 0): the far roots.
+/// about the planet's centre (971 km below y = 0, centered horizontally beneath
+/// the camera so clouds never hit the sphere horizon or NaN far from origin).
 fn cl_shell(dir: vec3<f32>, cam: vec3<f32>, r2: vec2<f32>) -> vec2<f32> {
-    var o = cam;
-    o.y = cam.y + 971.0;
+    let o = vec3<f32>(0.0, cam.y + 971.0, 0.0);
     let b = dot(dir, o);
     let b2 = 2.0 * b;
-    return (vec2<f32>(b * -2.0) + sqrt(vec2<f32>(b2 * b2) - (vec2<f32>(dot(o, o)) - r2) * 4.0)) * 0.5;
+    return (vec2<f32>(b * -2.0) + sqrt(max(vec2<f32>(b2 * b2) - (vec2<f32>(dot(o, o)) - r2) * 4.0, vec2<f32>(0.0)))) * 0.5;
 }
 
 const CL_LAYER: vec2<f32> = vec2<f32>(946729.0, 951600.25); // 973², 975.5²
@@ -307,13 +307,13 @@ fn fs_clouds_up(in: ClOut) -> @location(0) vec4<f32> {
     return c;
 }
 
-/// CloudsCompFS over the sky inside the main scene pass (before opaque,
-/// terrain, water, glass and transparent parts): alpha w², blended over the
-/// sky in Studio's stored form sqrt(c × Exposure), skipped below w 0.12.
+/// CloudsCompFS over the sky inside the main scene pass (after fs_sky, before
+/// opaque, terrain, water, glass and transparent parts): alpha w², hardware
+/// alpha-blended in Studio's stored form sqrt(c × Exposure) over the already-drawn
+/// sky + stars + sun + moon, skipped below w 0.12.
 @fragment
 fn fs_clouds_sky(in: ClOut) -> @location(0) vec4<f32> {
     let dir = cl_ray(in.pos.xy, cu.full.xy);
-    let px_ang = max(length(dpdx(dir)), length(dpdy(dir)));
     if (under_water()) {
         discard;
     }
@@ -325,12 +325,8 @@ fn fs_clouds_sky(in: ClOut) -> @location(0) vec4<f32> {
     if (!(c.w > 0.12)) {
         discard;
     }
-    var dst = sky_color_lod_k(dir, 0.0, sky_level(dir));
-    dst += night_stars(dir, px_ang);
     let e = g.params.y * 0.25;
     let ec = sqrt(clamp(c.rgb * e, vec3<f32>(0.0), vec3<f32>(1.0)));
     let a = c.w * c.w;
-    let ed = sqrt(clamp(dst * e, vec3<f32>(0.0), vec3<f32>(1.0)));
-    let o = ec * a + ed * (1.0 - a);
-    return vec4<f32>(o, 1.0);
+    return vec4<f32>(ec, a);
 }

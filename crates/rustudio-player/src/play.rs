@@ -711,8 +711,17 @@ impl ClientWindowState {
     }
 }
 
+/// The Enum.CloseReason a Studio Stop gives BindToClose callbacks.
+const CLOSE_REASON: &str = "DeveloperShutdown";
+
 pub struct PlaySession {
     pub mode: RunMode,
+    /// Stop has begun closing the session the way Studio does: the clients
+    /// left, and the server runs its BindToClose callbacks (since this instant).
+    pub(crate) closing: Option<rustudio_core::time::Instant>,
+    /// The close finished (every BindToClose returned, or the shutdown
+    /// deadline passed): the session can be torn down.
+    pub(crate) close_done: bool,
     /// The settings this session plays with: Workspace.AuthorityMode Server
     /// forces its five on (rustudio_core::authority), set once at Play start.
     pub authority: rustudio_core::authority::Effective,
@@ -775,6 +784,10 @@ pub struct PlaySession {
     respawn_at: Option<f64>,
     /// Spawn-protection ForceFields created from SpawnLocation.Duration: (server ref, expire time).
     spawn_forcefields: Vec<(Ref, f64)>,
+    /// Active avatar spawn effects waiting for `SPAWN_EFFECT_LIFETIME_S` disable.
+    spawn_effects_disable: Vec<(Ref, f64)>,
+    /// Active avatar spawn effects waiting for `SPAWN_EFFECT_LIFETIME_S + SPAWN_EFFECT_DESTROY_DELAY_S` Debris destroy.
+    spawn_effects_destroy: Vec<(Ref, f64)>,
     /// The dead character's parts the server took over (lane DEATH): server part → the
     /// client copy's interpolation buffer (physics::hum_body::Handover).
     handover: HashMap<Ref, rustudio_physics::physics::hum_body::Handover>,
@@ -958,6 +971,8 @@ impl PlaySession {
             map: Default::default(),
             physics: PlayPhysics(None),
             pending_frame: None,
+            closing: None,
+            close_done: false,
             server_phase: None,
             touch_seen: None,
             character: None,
@@ -966,6 +981,8 @@ impl PlaySession {
             join_pending: None,
             respawn_at: None,
             spawn_forcefields: Vec::new(),
+            spawn_effects_disable: Vec::new(),
+            spawn_effects_destroy: Vec::new(),
             handover: HashMap::default(),
             time: 0.0,
             keys_prev: HashSet::new(),
@@ -2062,12 +2079,17 @@ impl Game {
         let mut server_doc = self
             .doc
             .clone_for_play(format!("{} ({label}: Server)", self.doc.title));
-        // On iOS, spill the paused edit document's heavy binary/script blobs to
-        // NVMe immediately (before client_doc, Physics, and Luau VMs allocate)
-        // while keeping every instance & Ref intact for Team Create.
+        // On iOS/Android, spill the paused edit document's property payloads to
+        // app-private persistent storage (`paths::state()`, never `paths::cache()`
+        // which Android's OS cache cleaner can sweep mid-Play) before client_doc,
+        // Physics, and Luau VMs allocate, while keeping every instance & Ref
+        // intact for Team Create.
         #[cfg(any(target_os = "ios", target_os = "android"))]
         let spilled_saved_blobs = {
-            let spill_path = rustudio_core::paths::cache().join("play-saved-doc.spill");
+            static SPILL_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+            let seq = SPILL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let spill_path = rustudio_core::paths::state()
+                .join(format!("play-saved-doc-{}-{seq}.spill", std::process::id()));
             let doc_to_spill = edit_doc.as_mut().unwrap_or(&mut self.doc);
             match doc_to_spill.spill_heavy_blobs(&spill_path) {
                 Ok(s) => {
@@ -3056,6 +3078,51 @@ impl Game {
         self.swap_client(active);
     }
 
+    /// The active client's player leaves the server, as in Roblox:
+    /// CharacterRemoving and the character goes, PlayerRemoving(player, reason),
+    /// then the Player leaves Players.
+    pub(crate) fn player_leaves(&mut self, reason: &str) {
+        let Some(player) = self.play.as_ref().map(|s| s.player).filter(|p| p.is_some()) else {
+            return;
+        };
+        let model = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model);
+        if let Some(m) = model {
+            self.fire_character_removing(m);
+        }
+        let players = self.doc.find_child(self.doc.dom.root_ref(), "Players");
+        self.with_side(Side::Server, |rt, _, _| {
+            if let Some(ps) = players {
+                let reason = rt
+                    .lua
+                    .load(format!("return Enum.PlayerExitReason.{reason}"))
+                    .eval::<Value>()
+                    .unwrap_or(Value::Nil);
+                rt.fire(ps, "PlayerRemoving", vec![rt.inst(player), reason]);
+                rt.dispatch();
+            }
+            let leave = rt
+                .lua
+                .load("return function(p) local c = p.Character if c then p.Character = nil c:Destroy() end p.Parent = nil end")
+                .set_name("=rustudio.player_leaves")
+                .eval::<mlua::Function>();
+            if let Ok(f) = leave {
+                let left = rustudio_engine::runtime::security::with_main_identity(
+                    &rt.lua,
+                    rustudio_engine::runtime::security::CORE,
+                    || f.call::<()>(rt.inst(player)),
+                );
+                if let Err(e) = left {
+                    rt.report_error(&e);
+                }
+                rt.dispatch();
+            }
+        });
+        // The session stops driving the character it no longer has.
+        if let Some(s) = self.play.as_mut() {
+            s.character = None;
+        }
+    }
+
     /// Players.PlayerRemoving when Play stops (all players leave the server),
     /// with one dispatch so handlers run before the session goes.
     fn fire_player_removing(&mut self) {
@@ -3112,7 +3179,102 @@ impl Game {
         }
     }
 
+    /// Roblox's shutdown deadline: BindToClose callbacks get this long before
+    /// the server stops anyway (OnCloseTimeoutInSeconds' default).
+    pub const CLOSE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// Whether Stop has begun closing the session (and is waiting on it).
+    pub fn is_closing(&self) -> bool {
+        self.play.as_ref().is_some_and(|s| s.closing.is_some())
+    }
+
+    /// Whether a begun close has finished and the session can end.
+    pub fn close_finished(&self) -> bool {
+        self.play.as_ref().is_some_and(|s| s.closing.is_some() && s.close_done)
+    }
+
+    /// Begins Studio's Stop: the clients leave (PlayerRemoving, client scripts
+    /// stop stepping), then server BindToClose callbacks run while the server
+    /// keeps stepping until they return or `CLOSE_DEADLINE` passes.
+    pub(crate) fn begin_close(&mut self, _host: &mut dyn GameHost) {
+        if self.play.as_ref().is_none_or(|s| s.closing.is_some()) {
+            return;
+        }
+        if self.play.is_some() {
+            self.wait_for_play_physics();
+        }
+        self.server_front();
+        // Studio closes clients first: each active non-kicked player leaves.
+        let count = self.play.as_ref().map_or(0, |s| s.client_count);
+        for idx in 0..count {
+            self.swap_client(idx);
+            let already_kicked = self.play.as_ref().is_some_and(|s| s.game.kicked.is_some());
+            if !already_kicked {
+                self.player_leaves("Unknown");
+            }
+        }
+        self.with_side(Side::Server, |rt, _, _| {
+            if let Err(e) = rustudio_engine::runtime::begin_close(&rt.lua, CLOSE_REASON) {
+                rt.report_error(&e);
+            }
+            rt.dispatch();
+        });
+        self.shown_front();
+        if let Some(s) = self.play.as_mut() {
+            s.closing = Some(rustudio_core::time::Instant::now());
+        }
+        self.update_close_state();
+        if !self.close_finished() {
+            self.info("Stopping: the server is running its BindToClose callbacks (Stop again to end now)");
+        }
+    }
+
+    /// After a step while closing: done once no BindToClose callback is
+    /// still running, or at the shutdown deadline.
+    pub(crate) fn update_close_state(&mut self) {
+        let Some(since) = self.play.as_ref().filter(|s| !s.close_done).and_then(|s| s.closing) else {
+            return;
+        };
+        let pending = self
+            .with_play_side(Side::Server, |rt, _, _| rustudio_engine::runtime::close_pending(&rt.lua))
+            .unwrap_or(false);
+        let late = since.elapsed() >= Self::CLOSE_DEADLINE;
+        if pending && late {
+            self.warn("Cancelling remaining scheduled operations due to shutdown deadline being reached");
+        }
+        if !pending || late {
+            if let Some(s) = self.play.as_mut() {
+                s.close_done = true;
+            }
+        }
+    }
+
     pub fn stop_play(&mut self, host: &mut dyn GameHost) {
+        self.stop_play_now(host)
+    }
+
+    /// Stop as Studio's Stop button: begins the close (see begin_close); a
+    /// Stop while closing ends the session now.
+    pub fn request_stop(&mut self, host: &mut dyn GameHost) {
+        if !self.is_playing() {
+            return;
+        }
+        if self.is_closing() || self.teleport_to.is_some() || self.fixed_dt.is_some() {
+            return self.stop_play_now(host);
+        }
+        if self.play_thread.is_some() {
+            self.begin_close_worker();
+            if let Some(s) = self.play.as_mut() {
+                s.closing = Some(rustudio_core::time::Instant::now());
+            }
+        } else {
+            self.begin_close(host);
+        }
+    }
+
+    /// Ends the session at once (a forced Stop, a finished close, teleports,
+    /// self-tests): scripts' threads end with it.
+    pub fn stop_play_now(&mut self, host: &mut dyn GameHost) {
         rustudio_engine::runtime::domains::players_chat::clear_kicks();
         #[cfg(target_arch = "wasm32")]
         crate::game_view::web_release_any_pointer_lock();
@@ -3144,7 +3306,10 @@ impl Game {
                 s.server_phase = None;
             }
             self.server_front();
-            self.fire_player_removing();
+            // (A close already told the server the players left.)
+            if self.play.as_ref().is_some_and(|s| s.closing.is_none()) {
+                self.fire_player_removing();
+            }
             // The Play DataModels' plugin copies unload with them, the
             // clients' first (measured in Studio: PlayClient, then PlayServer).
             let count = self.play.as_ref().map_or(0, |s| s.client_count);
@@ -4347,11 +4512,19 @@ impl Game {
                     ));
                 }
                 self.dress_character(m);
-                // The avatar's equipped emotes (Humanoid:PlayEmote, /e, the
-                // emote wheel read them from here).
-                if let Some(look) = self.account.avatar().filter(|l| !l.emotes.is_empty()).cloned() {
+                // The avatar's equipped emotes and spawn effect (Humanoid:PlayEmote,
+                // /e, emote wheel, and Studio 0.750 playSpawnEffect read them from here).
+                if let Some(look) = self
+                    .account
+                    .avatar()
+                    .filter(|l| !l.emotes.is_empty() || l.spawn_effect.is_some())
+                    .cloned()
+                {
                     if let Some(h) = self.doc.dom.descendants_of(m).find(|i| i.class == "Humanoid").map(|i| i.referent()) {
                         self.doc.dom.insert(h, rustudio_engine::avatar::emote_description(&look));
+                    }
+                    if let Some((_, bytes)) = &look.spawn_effect {
+                        rustudio_engine::avatar::apply_spawn_effect_bytes(&mut self.doc, m, bytes, false);
                     }
                 }
                 m
@@ -4544,6 +4717,46 @@ impl Game {
             self.doc.mark_tree(ff);
             if let Some(s) = self.play.as_mut() {
                 s.spawn_forcefields.push((ff, s.time + spawn_ff_duration as f64));
+            }
+        }
+
+        // Player::finishCharacterLoading:
+        // Play attached RBX_spawnEffect emitters on non-StarterCharacter spawns when
+        // AvatarAccessoryRules.EnableSpawnEffects is true and no ForceField is active;
+        // otherwise clear them so they don't linger or clash with a spawn ForceField.
+        if !custom_starter {
+            let has_ff = spawn_ff_duration > 0.0
+                || self.doc.dom.get_by_ref(m).is_some_and(|i| {
+                    i.children()
+                        .iter()
+                        .any(|&c| self.doc.class_of(c).is_some_and(|k| doc::is_a(&k, "ForceField")))
+                });
+            if !has_ff
+                && self.doc.spawn_effects_enabled()
+                && rustudio_engine::avatar::has_spawn_effect_description(&self.doc, m)
+            {
+                let roots = rustudio_engine::avatar::spawn_effect_instances(&self.doc, m);
+                if !roots.is_empty() {
+                    let now = self.play.as_ref().map_or(0.0, |s| s.time);
+                    for &r in &roots {
+                        rustudio_engine::avatar::set_spawn_effect_emitters_enabled(&mut self.doc, r, true);
+                        if let Some(s) = self.play.as_mut() {
+                            s.spawn_effects_disable.push((r, now + mech::SPAWN_EFFECT_LIFETIME_S));
+                            s.spawn_effects_destroy.push((
+                                r,
+                                now + mech::SPAWN_EFFECT_LIFETIME_S + mech::SPAWN_EFFECT_DESTROY_DELAY_S,
+                            ));
+                        }
+                    }
+                    if let Some(inst) = self.doc.dom.get_by_ref_mut(player) {
+                        inst.properties
+                            .insert(ustr("InternalSpawnEffectPlayed"), Variant::Bool(true));
+                    }
+                    self.doc.mark_prop(player, ustr("InternalSpawnEffectPlayed"));
+                    self.record(RepOp::Prop(player, "InternalSpawnEffectPlayed".into()));
+                }
+            } else {
+                let _ = rustudio_engine::avatar::clear_spawn_effects(&mut self.doc, m);
             }
         }
 
@@ -5703,6 +5916,7 @@ impl Game {
             self.flush_direct_editor_edits();
             self.drain_direct_client_window_inputs(&mut keyboard);
             self.step_play(dt, host, &keyboard, false);
+            self.update_close_state();
             if self.play.is_some() {
                 let _ = self.doc.marks_for(rustudio_core::doc::Reader::RenderSnapshot);
                 self.sync_direct_client_windows();
@@ -6010,6 +6224,7 @@ impl Game {
             self.threaded_step(keyboard, dt, host);
         } else {
             self.step_play(dt, host, &keyboard, false);
+            self.update_close_state();
         }
     }
 
@@ -6953,6 +7168,72 @@ impl Game {
                 });
             }
         }
+        // Studio 0.750 spawn effect lifecycle: disable ParticleEmitters after
+        // SPAWN_EFFECT_LIFETIME_S (0.25 s live FFlag) and destroy RBX_spawnEffect roots
+        // via Debris after SPAWN_EFFECT_LIFETIME_S + SPAWN_EFFECT_DESTROY_DELAY_S (5.25 s).
+        let (disable_fx, destroy_fx): (Vec<Ref>, Vec<Ref>) = if let Some(s) = self.play.as_mut() {
+            let now = s.time;
+            let mut dis = Vec::new();
+            s.spawn_effects_disable.retain(|&(r, at)| {
+                if now >= at {
+                    dis.push(r);
+                    false
+                } else {
+                    true
+                }
+            });
+            let mut del = Vec::new();
+            s.spawn_effects_destroy.retain(|&(r, at)| {
+                if now >= at {
+                    del.push(r);
+                    false
+                } else {
+                    true
+                }
+            });
+            (dis, del)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        if !disable_fx.is_empty() {
+            let mut disabled_emitters = Vec::new();
+            for r in disable_fx {
+                if self.doc.exists(r) {
+                    for em in rustudio_engine::avatar::set_spawn_effect_emitters_enabled(&mut self.doc, r, false) {
+                        self.record(RepOp::Prop(em, "Enabled".into()));
+                        disabled_emitters.push(em);
+                    }
+                }
+            }
+            if !disabled_emitters.is_empty() {
+                self.with_side(Side::Server, |rt, _, _| {
+                    for em in disabled_emitters {
+                        rt.notify_prop(em, "Enabled");
+                    }
+                    rt.dispatch();
+                });
+            }
+        }
+        if !destroy_fx.is_empty() {
+            let mut removed = Vec::new();
+            for r in destroy_fx {
+                if self.doc.exists(r) {
+                    let old_parent = self.doc.dom.get_by_ref(r).map(|i| i.parent()).unwrap_or(Ref::none());
+                    self.doc.dom.destroy(r);
+                    self.doc.mark_tree(r);
+                    self.record(RepOp::Destroy(r));
+                    removed.push((r, old_parent));
+                }
+            }
+            if !removed.is_empty() {
+                self.with_side(Side::Server, |rt, _, _| {
+                    for (r, old_parent) in removed {
+                        rt.notify_parent(r, old_parent, Ref::none(), Vec::new());
+                    }
+                    rt.dispatch();
+                });
+            }
+        }
         self.replicate();
 
         self.game_tick_end();
@@ -7055,6 +7336,9 @@ impl Game {
         let began = std::mem::take(began);
         let ended = std::mem::take(ended);
         let (mode, dt, realtime) = (phase.mode, client_dt, phase.realtime);
+        // While the session closes the clients have left (Studio closes
+        // PlayClient first): their scripts no longer run.
+        let mode = if self.play.as_ref().is_some_and(|s| s.closing.is_some()) { RunMode::Run } else { mode };
         let my_hum_ev = phase.hum_events.iter().find(|e| e.client_idx == client_idx);
         let humanoid_server = my_hum_ev.and_then(|e| e.humanoid_server);
         let seat_server = my_hum_ev.and_then(|e| e.seat_server);
@@ -7470,7 +7754,8 @@ impl Game {
             if let Some(on) = window_focus_change {
                 rt.spawn_global("__rs_window_focus", vec![Value::Boolean(on)]);
             }
-            if mouse_moved && !touch_mode {
+            let allow_mouse = !touch_mode || rustudio_engine::mouse_lock::virtual_mouse_active();
+            if mouse_moved && allow_mouse {
                 ev(
                     "Change",
                     "MouseMovement",
@@ -7480,7 +7765,7 @@ impl Game {
                     mouse_move_processed,
                 );
             }
-            if !touch_mode {
+            if allow_mouse {
                 for &z in &wheel {
                     let s = |x: &str| Value::String(rt.lua.create_string(x).expect("lua string"));
                     rt.spawn_global(
@@ -9384,6 +9669,7 @@ mod client_start_order_tests {
 
     #[test]
     fn native_touch_pointerdown_before_touchstart_rotates_camera() {
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if rustudio_core::default_scripts::studio_dir().is_none() {
             return;
         }
@@ -11776,6 +12062,332 @@ mod autoplay_sound_tests {
             game.run_luau(Side::Client, r#"
                 assert(_G.got == "hello", "got=" .. tostring(_G.got))
                 assert(_G.attr == "hello", "attr=" .. tostring(_G.attr))
+            "#),
+            None
+        );
+    }
+
+    #[test]
+    fn spawn_effect_api_and_play_lifecycle_match_studio() {
+        let encode = |dom: &rbx_dom_weak::WeakDom| -> Vec<u8> {
+            let mut b = Vec::new();
+            rustudio_core::doc::binary_serializer().serialize(&mut b, dom, dom.root().children()).unwrap();
+            b
+        };
+        // Fixture shaped like real Roblox "Sunring" (114883751886011):
+        // Folder -> 2 Attachments -> ParticleEmitters with Enabled = false.
+        let fx_dom = rbx_dom_weak::WeakDom::new(
+            InstanceBuilder::new("DataModel").with_child(
+                InstanceBuilder::new("Folder")
+                    .with_name("Sunring")
+                    .with_child(
+                        InstanceBuilder::new("Attachment")
+                            .with_name("AttA")
+                            .with_child(
+                                InstanceBuilder::new("ParticleEmitter")
+                                    .with_name("Swirl")
+                                    .with_property("Enabled", false),
+                            )
+                            .with_child(
+                                InstanceBuilder::new("ParticleEmitter")
+                                    .with_name("Godrays")
+                                    .with_property("Enabled", false),
+                            ),
+                    )
+                    .with_child(
+                        InstanceBuilder::new("Attachment")
+                            .with_name("AttB")
+                            .with_child(
+                                InstanceBuilder::new("ParticleEmitter")
+                                    .with_name("Embers")
+                                    .with_property("Enabled", false),
+                            ),
+                    ),
+            ),
+        );
+        let fx_bytes = encode(&fx_dom);
+        let make_look = || rustudio_engine::avatar::AvatarLook {
+            user_id: 1,
+            r15: true,
+            spawn_effect: Some((114883751886011, fx_bytes.clone())),
+            ..Default::default()
+        };
+
+        let set_spawn_duration = |game: &mut Game, dur: i32| {
+            if let Some(ws) = game.doc.workspace() {
+                if let Some(sp) = game.doc.find_child(ws, "SpawnLocation") {
+                    if let Some(inst) = game.doc.dom.get_by_ref_mut(sp) {
+                        inst.properties.insert(rbx_dom_weak::ustr("Duration"), Variant::Int32(dur));
+                    }
+                }
+            }
+        };
+
+        // Case 1: Normal spawn (Duration = 0, EnableSpawnEffects = true) plays,
+        // latches HasSpawnEffectPlayed() = true, disables after 0.25 s, destroys after 5.25 s.
+        let mut game = Game::new(None);
+        set_spawn_duration(&mut game, 0);
+        game.account.set_test_avatar(make_look());
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        for _ in 0..8 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                assert(Enum.AssetType.SpawnEffect.Value == 97, "AssetType.SpawnEffect")
+                assert(Enum.AvatarAssetType.SpawnEffect.Value == 97, "AvatarAssetType.SpawnEffect")
+                assert(Enum.AvatarEffectType.None.Value == 0, "AvatarEffectType.None")
+                assert(Enum.AvatarEffectType.Spawn.Value == 1, "AvatarEffectType.Spawn")
+
+                local aed = Instance.new("AvatarEffectDescription")
+                assert(aed.AssetId == 0 and aed.EffectType == Enum.AvatarEffectType.None)
+                aed.AssetId = 12345
+                aed.EffectType = Enum.AvatarEffectType.Spawn
+                assert(aed.AssetId == 12345 and aed.EffectType == Enum.AvatarEffectType.Spawn)
+
+                local rules = Instance.new("AvatarAccessoryRules")
+                assert(rules.EnableSpawnEffects == true)
+                rules.EnableSpawnEffects = false
+                assert(rules.EnableSpawnEffects == false)
+
+                local plr = game:GetService("Players"):GetPlayers()[1]
+                -- RobloxScriptSecurity: normal scripts lack capability RobloxScript.
+                local ok_sec, err_sec = pcall(function() return plr:HasSpawnEffectPlayed() end)
+                assert(not ok_sec and tostring(err_sec):find("RobloxScript", 1, true), tostring(err_sec))
+
+                local hrp = plr.Character.HumanoidRootPart
+                local roots, enabled = 0, 0
+                for _, c in hrp:GetChildren() do
+                    if c:GetAttribute("RBX_spawnEffect") == true then
+                        roots += 1
+                        for _, d in c:GetDescendants() do
+                            if d:IsA("ParticleEmitter") and d.Enabled then
+                                enabled += 1
+                            end
+                        end
+                    end
+                end
+                assert(roots == 2 and enabled == 3, string.format("roots=%d enabled=%d", roots, enabled))
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau_as(
+                Side::Server,
+                r#"
+                    local plr = game:GetService("Players"):GetPlayers()[1]
+                    assert(plr:HasSpawnEffectPlayed() == true, "HasSpawnEffectPlayed should be true")
+                "#,
+                rustudio_engine::runtime::security::CORE,
+            ),
+            None
+        );
+        // Advance past SPAWN_EFFECT_LIFETIME_S (0.25 s), before destroy (5.25 s):
+        // roots stay parented while particles fade, but all emitters are Enabled == false.
+        for _ in 0..30 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local hrp = game:GetService("Players"):GetPlayers()[1].Character.HumanoidRootPart
+                local roots, enabled = 0, 0
+                for _, c in hrp:GetChildren() do
+                    if c:GetAttribute("RBX_spawnEffect") == true then
+                        roots += 1
+                        for _, d in c:GetDescendants() do
+                            if d:IsA("ParticleEmitter") and d.Enabled then
+                                enabled += 1
+                            end
+                        end
+                    end
+                end
+                assert(roots == 2 and enabled == 0, string.format("at t~0.55s: roots=%d enabled=%d", roots, enabled))
+            "#),
+            None
+        );
+        // Advance past SPAWN_EFFECT_LIFETIME_S + SPAWN_EFFECT_DESTROY_DELAY_S (5.25 s):
+        // RBX_spawnEffect instances are destroyed.
+        for _ in 0..330 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local hrp = game:GetService("Players"):GetPlayers()[1].Character.HumanoidRootPart
+                local roots = 0
+                for _, c in hrp:GetChildren() do
+                    if c:GetAttribute("RBX_spawnEffect") == true then roots += 1 end
+                end
+                assert(roots == 0, "expected 0 roots after 5.25s, got " .. roots)
+            "#),
+            None
+        );
+
+        // Case 2: SpawnLocation.Duration > 0 creates ForceField -> spawn effect is skipped & cleared.
+        let mut game_ff = Game::new(None);
+        set_spawn_duration(&mut game_ff, 10);
+        game_ff.account.set_test_avatar(make_look());
+        game_ff.start_play_joined();
+        for _ in 0..10 {
+            game_ff.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game_ff.run_luau_as(
+                Side::Server,
+                r#"
+                    local plr = game:GetService("Players"):GetPlayers()[1]
+                    assert(plr.Character:FindFirstChildOfClass("ForceField") ~= nil, "expected ForceField")
+                    assert(plr:HasSpawnEffectPlayed() == false, "ForceField should suppress spawn effect")
+                    local hrp = plr.Character.HumanoidRootPart
+                    for _, c in hrp:GetChildren() do
+                        assert(c:GetAttribute("RBX_spawnEffect") ~= true, "RBX_spawnEffect should be cleared on ForceField spawn")
+                    end
+                "#,
+                rustudio_engine::runtime::security::CORE,
+            ),
+            None
+        );
+
+        // Case 3: AvatarAccessoryRules.EnableSpawnEffects = false -> spawn effect is skipped & cleared.
+        let mut game_off = Game::new(None);
+        set_spawn_duration(&mut game_off, 0);
+        let root_ref = game_off.doc.dom.root_ref();
+        let avs = game_off
+            .doc
+            .find_child(root_ref, "AvatarSettings")
+            .unwrap_or_else(|| game_off.doc.dom.insert(root_ref, InstanceBuilder::new("AvatarSettings").with_name("AvatarSettings")));
+        let ar = game_off
+            .doc
+            .dom
+            .insert(avs, InstanceBuilder::new("AvatarRules").with_name("DefaultAvatarRules"));
+        game_off.doc.dom.insert(
+            ar,
+            InstanceBuilder::new("AvatarAccessoryRules")
+                .with_name("AvatarAccessoryRules")
+                .with_property("EnableSpawnEffects", false),
+        );
+        game_off.account.set_test_avatar(make_look());
+        game_off.start_play_joined();
+        for _ in 0..10 {
+            game_off.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game_off.run_luau_as(
+                Side::Server,
+                r#"
+                    local plr = game:GetService("Players"):GetPlayers()[1]
+                    assert(plr.Character:FindFirstChildOfClass("ForceField") == nil, "no ForceField when Duration=0")
+                    assert(plr:HasSpawnEffectPlayed() == false, "EnableSpawnEffects=false should suppress spawn effect")
+                    local hrp = plr.Character.HumanoidRootPart
+                    for _, c in hrp:GetChildren() do
+                        assert(c:GetAttribute("RBX_spawnEffect") ~= true, "RBX_spawnEffect should be cleared when disabled")
+                    end
+                "#,
+                rustudio_engine::runtime::security::CORE,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn play_avatar_effect_async_and_apply_description_work() {
+        let encode = |dom: &rbx_dom_weak::WeakDom| -> Vec<u8> {
+            let mut b = Vec::new();
+            rustudio_core::doc::binary_serializer().serialize(&mut b, dom, dom.root().children()).unwrap();
+            b
+        };
+        let fx_dom = rbx_dom_weak::WeakDom::new(
+            InstanceBuilder::new("DataModel").with_child(
+                InstanceBuilder::new("Attachment")
+                    .with_name("BurstAtt")
+                    .with_child(
+                        InstanceBuilder::new("ParticleEmitter")
+                            .with_name("Burst")
+                            .with_property("Enabled", false),
+                    ),
+            ),
+        );
+        let bad_dom = rbx_dom_weak::WeakDom::new(
+            InstanceBuilder::new("DataModel").with_child(InstanceBuilder::new("Part").with_name("NotAnEffect")),
+        );
+        rustudio_engine::runtime::domains::avatar::web::seed_asset_for_test(9100001, encode(&fx_dom));
+        rustudio_engine::runtime::domains::avatar::web::seed_asset_for_test(9100002, encode(&bad_dom));
+
+        let mut game = Game::new(None);
+        if let Some(ws) = game.doc.workspace() {
+            if let Some(sp) = game.doc.find_child(ws, "SpawnLocation") {
+                if let Some(inst) = game.doc.dom.get_by_ref_mut(sp) {
+                    inst.properties.insert(rbx_dom_weak::ustr("Duration"), Variant::Int32(0));
+                }
+            }
+        }
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        for _ in 0..10 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        // Verify PlayAvatarEffectAsync enforces RobloxScriptSecurity at normal identity.
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local hum = game:GetService("Players"):GetPlayers()[1].Character.Humanoid
+                local ok, err = pcall(function() hum:PlayAvatarEffectAsync(9100001) end)
+                assert(not ok and tostring(err):find("RobloxScript", 1, true), tostring(err))
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau_as(Side::Server, r#"
+                _G.fx_done = false
+                _G.fx_err = nil
+                task.spawn(function()
+                    local ok, err = pcall(function()
+                        local char = game:GetService("Players"):GetPlayers()[1].Character
+                        local hum = char.Humanoid
+
+                        -- Error checks matching Studio 0.750:
+                        local ok0, err0 = pcall(function() hum:PlayAvatarEffectAsync(0) end)
+                        assert(not ok0 and tostring(err0):find("Asset ID must be greater than 0", 1, true), tostring(err0))
+
+                        local loose = Instance.new("Humanoid")
+                        local ok2, err2 = pcall(function() loose:PlayAvatarEffectAsync(9100001) end)
+                        assert(not ok2 and tostring(err2):find("Humanoid must be parented to a character model", 1, true), tostring(err2))
+
+                        -- ApplyDescription attaches RBX_spawnEffect with Enabled = false:
+                        local hd = Instance.new("HumanoidDescription")
+                        local aed = Instance.new("AvatarEffectDescription", hd)
+                        aed.AssetId = 9100001
+                        aed.EffectType = Enum.AvatarEffectType.Spawn
+                        hum:ApplyDescription(hd)
+                        local att = char.HumanoidRootPart:FindFirstChild("BurstAtt")
+                        assert(att ~= nil and att:GetAttribute("RBX_spawnEffect") == true, "ApplyDescription must attach BurstAtt")
+                        assert(att.Burst.Enabled == false, "ApplyDescription must leave emitters Enabled = false")
+
+                        -- ApplyDescriptionReset without AvatarEffectDescription clears RBX_spawnEffect:
+                        hum:ApplyDescriptionReset(Instance.new("HumanoidDescription"))
+                        assert(char.HumanoidRootPart:FindFirstChild("BurstAtt") == nil, "ApplyDescriptionReset must clear RBX_spawnEffect")
+
+                        -- PlayAvatarEffectAsync attaches with Enabled = true and returns {Instance}:
+                        local res = hum:PlayAvatarEffectAsync(9100001)
+                        assert(type(res) == "table" and #res == 1 and res[1].Name == "BurstAtt", "PlayAvatarEffectAsync return")
+                        assert(res[1]:GetAttribute("RBX_spawnEffect") == true and res[1].Burst.Enabled == true, "enabled on play")
+
+                        -- Invalid bundle errors:
+                        local ok3, err3 = pcall(function() hum:PlayAvatarEffectAsync(9100002) end)
+                        assert(not ok3 and tostring(err3):find("Avatar effect bundle contained no valid effect instances", 1, true), tostring(err3))
+                    end)
+                    if not ok then _G.fx_err = tostring(err) end
+                    _G.fx_done = true
+                end)
+            "#, rustudio_engine::runtime::security::CORE),
+            None
+        );
+        for _ in 0..30 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                assert(_G.fx_done, "async spawn effect test did not finish")
+                assert(_G.fx_err == nil, "async spawn effect test failed: " .. tostring(_G.fx_err))
             "#),
             None
         );

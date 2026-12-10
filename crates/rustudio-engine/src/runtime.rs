@@ -47,6 +47,11 @@ pub mod security;
 mod routes;
 #[path = "sim_access.rs"]
 pub mod sim_access;
+#[path = "remote_xfer.rs"]
+pub mod remote_xfer;
+pub use remote_xfer::{
+    Xfer, XferContent, export, export_args, import, wire_tuple_bytes, wire_xfer_bytes,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunMode {
@@ -94,28 +99,6 @@ pub enum RepOp {
     /// DestroyInstance item); the client destroys its copy.
     Destroy(Ref),
     Persistence(Ref, Ref, bool),
-}
-
-/// A Lua value that can cross between the server and client VMs (functions
-/// and coroutines can't, as in Roblox).
-#[derive(Debug, Clone)]
-pub enum Xfer {
-    Nil,
-    Bool(bool),
-    Num(f64),
-    Str(Vec<u8>),
-    Table(Vec<(Xfer, Xfer)>),
-    Inst(Ref),
-    V3(Vec3),
-    V2(glam::Vec2),
-    CF(Xform),
-    C3([f32; 3]),
-    Brick(rbx_dom_weak::types::BrickColor),
-    UDim(LUDim),
-    UDim2(LUDim2),
-    EnumItem(LEnumItem),
-    /// A Luau buffer (copied, as Roblox copies buffers across remotes).
-    Buffer(Vec<u8>),
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +179,8 @@ pub struct World {
     pub persistent_players: HashMap<Ref, HashSet<Ref>>,
     /// Remote calls waiting to cross to the other side.
     pub outbox: Vec<RemoteMsg>,
+    /// Per-peer `UnreliableRemoteEvent` rate limiter (6000 events / 10 s).
+    pub(crate) unreliable_rate: remote_xfer::UnreliableRateTracker,
     pub time: f64,
     /// Waits and delays also come due by wall time, as Roblox's scheduler
     /// counts them: Roblox caps the game's frame step at 1/15 s (time(),
@@ -244,6 +229,12 @@ pub struct World {
     pub died: Vec<Ref>,
     /// Players that asked for a new character (Player:LoadCharacter).
     pub load_character: Vec<Ref>,
+    /// game:BindToClose callbacks (server), with their registrant's identity.
+    pub close_callbacks: Vec<(Function, u8)>,
+    /// The DataModel is closing (Stop): BindToClose callbacks are running.
+    pub closing: bool,
+    /// The BindToClose threads begin_close started.
+    pub close_threads: Vec<Thread>,
     /// KeyCode names held down (UserInputService:IsKeyDown).
     pub keys_down: HashSet<String>,
     /// Enum.CoreGuiType names turned off by StarterGui:SetCoreGuiEnabled.
@@ -399,6 +390,9 @@ pub struct World {
     /// (`Runtime::start_core_scripts`): the modules' bytecode by instance
     /// and the CoreScripts by name.
     pub core_scripts: rustudio_core::core_scripts::Installed,
+    /// Set if any runtime tag is written under CorePackages / CoreGui.RobloxGui.Modules
+    /// (so `sync_tag_cache` can skip those ~53,000 static bytecode modules on initial scan).
+    pub(crate) core_scripts_tagged: bool,
     /// Per-WorldRoot physics worlds created lazily by `WorldRoot:StepPhysics`.
     pub(crate) step_physics: HashMap<Ref, Box<rustudio_physics::physics::Physics>>,
 }
@@ -952,6 +946,7 @@ impl World {
             stream_requests: Vec::new(),
             persistent_players: HashMap::new(),
             outbox: Vec::new(),
+            unreliable_rate: remote_xfer::UnreliableRateTracker::default(),
             time: 0.0,
             realtime: false,
             network_ping: 0.0,
@@ -966,6 +961,9 @@ impl World {
             velocity_requests: Vec::new(),
             died: Vec::new(),
             load_character: Vec::new(),
+            close_callbacks: Vec::new(),
+            closing: false,
+            close_threads: Vec::new(),
             keys_down: HashSet::new(),
             core_gui_off: HashSet::new(),
             topbar_off: false,
@@ -1019,6 +1017,7 @@ impl World {
             prop_ref_counts: HashMap::new(),
             vf_cameras: HashMap::new(),
             core_scripts: Default::default(),
+            core_scripts_tagged: false,
             step_physics: HashMap::new(),
             requests: Default::default(),
             input: Default::default(),
@@ -1655,8 +1654,8 @@ fn lua_to_variant(
         // shows the frame): Place D's second admin script binds a number state to
         // Visible, and Studio takes it (round 26).
         VariantType::Bool => Variant::Bool(!matches!(v, Value::Nil | Value::Boolean(false))),
-        VariantType::Int32 => Variant::Int32(number()? as i32),
-        VariantType::Int64 => Variant::Int64(number()? as i64),
+        VariantType::Int32 => Variant::Int32(number()?.round() as i32),
+        VariantType::Int64 => Variant::Int64(number()?.round() as i64),
         VariantType::Float32 => Variant::Float32(number()? as f32),
         VariantType::Float64 => Variant::Float64(number()?),
         VariantType::String => match v {
@@ -1734,9 +1733,18 @@ fn lua_to_variant(
                 Value::Number(n) => *n as u32,
                 // A whole number reaches here as an integer (`TopSurface = 0`).
                 Value::Integer(n) => *n as u32,
-                Value::String(s) => LEnumItem::from_name(ename, &s.to_str()?)
-                    .map(|i| i.value)
-                    .ok_or_else(|| bad_assign(prop, "EnumItem", v))?,
+                Value::String(s) => {
+                    let raw = s.to_str()?;
+                    LEnumItem::from_name(ename, &raw).map(|i| i.value).ok_or_else(|| {
+                        if ename.is_empty() {
+                            bad_assign(prop, "EnumItem", v)
+                        } else {
+                            rt_err(format!(
+                                "Unable to assign property {prop}. Invalid value \"{raw}\" for enum {ename}"
+                            ))
+                        }
+                    })?
+                }
                 _ => return Err(bad_assign(prop, "EnumItem", v)),
             };
             Variant::Enum(Enum::from_u32(value))
@@ -2717,6 +2725,13 @@ fn camera_zoom_opposite(class: &str, property: &str) -> Option<&'static str> {
     }
 }
 
+#[inline]
+fn clamp_part_size(v: Vec3) -> Vector3 {
+    // Studio clamps finite BasePart.Size axes to [0.001, 2048] studs.
+    let c = |x: f32| if x.is_finite() { x.clamp(0.001, 2048.0) } else { x };
+    Vector3::new(c(v.x), c(v.y), c(v.z))
+}
+
 /// `inst.key = value` for a reflected property stored as given: no domain,
 /// runtime_ext or capability rule takes the member, it isn't one of
 /// newindex_routed's own (Name, Parent, Attachment / BasePart frames, a
@@ -2799,10 +2814,16 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<
             Variant::Float32(mech::setter_clamp(class, canon, f).unwrap_or(f))
         }
         (VariantType::Float64, FastVal::Num(n)) => Variant::Float64(n),
-        (VariantType::Int32, FastVal::Num(n)) => Variant::Int32(n as i32),
-        (VariantType::Int64, FastVal::Num(n)) => Variant::Int64(n as i64),
+        (VariantType::Int32, FastVal::Num(n)) => Variant::Int32(n.round() as i32),
+        (VariantType::Int64, FastVal::Num(n)) => Variant::Int64(n.round() as i64),
         (VariantType::Bool, FastVal::Bool(b)) => Variant::Bool(b),
-        (VariantType::Vector3, FastVal::Vec3(v)) => Variant::Vector3(Vector3::new(v.x, v.y, v.z)),
+        (VariantType::Vector3, FastVal::Vec3(v)) => {
+            if canon == "Size" && doc::is_a(class, "BasePart") {
+                Variant::Vector3(clamp_part_size(v))
+            } else {
+                Variant::Vector3(Vector3::new(v.x, v.y, v.z))
+            }
+        }
         (VariantType::CFrame, FastVal::CFrame(x)) => Variant::CFrame(x.orthonormalized().to_cframe()),
         (VariantType::Vector2, FastVal::Vec2(v)) => Variant::Vector2(Vector2::new(v.x, v.y)),
         (VariantType::Color3 | VariantType::Color3uint8, FastVal::Color3(c)) => {
@@ -3445,7 +3466,16 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
             return Err(rt_err("The Parent property of game is locked"));
         }
         if new_parent.is_some() {
-            if new_parent == r || w.d().is_ancestor(r, new_parent) {
+            if new_parent == r {
+                let name = w
+                    .d()
+                    .dom
+                    .get_by_ref(r)
+                    .map(|i| i.name.clone())
+                    .unwrap_or_default();
+                return Err(rt_err(format!("Attempt to set {name} as its own parent")));
+            }
+            if w.d().is_ancestor(r, new_parent) {
                 return Err(rt_err(
                     "Attempt to set parent of an Instance to itself or one of its descendants",
                 ));
@@ -4738,15 +4768,22 @@ fn newindex_routed(
                 Value::Integer(n) => n.to_string(),
                 _ => return Err(bad_assign("Name", "string", &value)),
             };
-            let pname = Value::String(lua.create_string("Name")?);
             let mut w = world(lua)?;
             let rec = w.mode == RunMode::Edit && w.d().records_change(r);
+            let mut changed = false;
             if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
-                let old = std::mem::replace(&mut i.name, s.clone());
-                if rec && old != s {
-                    w.dm().note_script_change(doc::Change::Name { r, old, new: s });
+                if i.name != s {
+                    changed = true;
+                    let old = std::mem::replace(&mut i.name, s.clone());
+                    if rec {
+                        w.dm().note_script_change(doc::Change::Name { r, old, new: s });
+                    }
                 }
             }
+            if !changed {
+                return Ok(());
+            }
+            let pname = Value::String(lua.create_string("Name")?);
             w.dm().mark_prop(r, ustr("Name"));
             w.fire(r, "Changed", vec![pname]);
             w.fire(r, "Changed:Name", vec![]);
@@ -4904,6 +4941,11 @@ fn newindex_routed(
                 store_prop(lua, r, "CFrame", Variant::CFrame(nx.to_cframe()))?;
                 adjust_joints_after_part_move(lua, r)?;
                 return fire_changed(lua, r, key);
+            }
+            "Size" => {
+                let v =
+                    opt_ud::<LVector3>(&value).ok_or_else(|| bad_assign(key, "Vector3", &value))?;
+                return store_prop(lua, r, "Size", Variant::Vector3(clamp_part_size(v.0)));
             }
             "BrickColor" | "brickColor" => {
                 let b = opt_ud::<LBrickColor>(&value)
@@ -6286,7 +6328,7 @@ fn check_attribute_name(n: &str) -> mlua::Result<()> {
         .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'/')))
     {
         return Err(rt_err(format!(
-            "Attribute name contains illegal character '{}'",
+            "Attribute name contains illegal character '{}' (\"{n}\")",
             c as char
         )));
     }
@@ -6480,6 +6522,8 @@ fn attribute_value(v: &Value) -> mlua::Result<Option<Variant>> {
                 Some(Variant::Color3(Color3::new(c.0[0], c.0[1], c.0[2])))
             } else if let Some(c) = opt_ud::<LCFrame>(v) {
                 Some(Variant::CFrame(c.0.to_cframe()))
+            } else if matches!(v, Value::Table(_)) {
+                return Err(rt_err("Array is not a supported attribute type"));
             } else {
                 return Err(rt_err(format!(
                     "{} is not a supported attribute type",
@@ -6751,6 +6795,11 @@ fn call_method_routed(
         }
         "SetAttribute" => {
             let n = arg_str(&args, 1, "string")?;
+            if n.starts_with("RBX") && !security::has_roblox_script(lua) {
+                return Err(rt_err(format!(
+                    "Attempt to assign attribute {n}. CoreScript permission required"
+                )));
+            }
             let var = attribute_value(&arg(&args, 2))?;
             // (Server Authority's limits on the server come first, with
             // Studio's 50-character message for a long name.)
@@ -6882,18 +6931,23 @@ fn call_method_routed(
             none()
         }
         "Fire" => {
-            let rest: Vec<Value> = args.iter().skip(1).cloned().collect();
-            world(lua)?.fire(this, "Event", rest);
+            // Studio deep-copies tables (dropping metatables) and buffers across BindableEvent:Fire.
+            let rest: MultiValue = args.into_iter().skip(1).collect();
+            let cloned = clone_bindable_args(lua, rest)?;
+            world(lua)?.fire(this, "Event", cloned.into_iter().collect());
             none()
         }
         "FireServer" => {
             if world(lua)?.side != Side::Client {
                 return Err(rt_err("FireServer can only be called from the client"));
             }
-            let payload: Vec<Xfer> = args.iter().skip(1).map(|v| export(v, 0)).collect();
+            let payload = export_args(args.iter().skip(1))?;
             let mut w = world(lua)?;
             if w.has_peer {
                 let kind = if w.d().class_of(this).is_some_and(|k| k == "UnreliableRemoteEvent") {
+                    if !remote_xfer::check_unreliable_send(&mut w, None, &payload) {
+                        return none();
+                    }
                     RemoteKind::UnreliableEvent
                 } else {
                     RemoteKind::Event
@@ -6913,10 +6967,10 @@ fn call_method_routed(
             }
             let target = if name == "FireClient" {
                 let p = opt_inst(&arg(&args, 1))
-                    .ok_or_else(|| rt_err("FireClient: player argument must be a Player"))?;
+                    .ok_or_else(|| rt_err("FireClient: player argument must be a Player object"))?;
                 let is_player = world(lua)?.d().class_of(p).is_some_and(|k| k == "Player");
                 if !is_player {
-                    return Err(rt_err("FireClient: player argument must be a Player"));
+                    return Err(rt_err("FireClient: player argument must be a Player object"));
                 }
                 Some(p)
             } else {
@@ -6925,7 +6979,7 @@ fn call_method_routed(
             // FireAllClients before any Player has joined has no recipients
             // (Roblox does not replay pre-join FireAllClients to future players).
             let skip = if name == "FireClient" { 2 } else { 1 };
-            let payload: Vec<Xfer> = args.iter().skip(skip).map(|v| export(v, 0)).collect();
+            let payload = export_args(args.iter().skip(skip))?;
             let mut w = world(lua)?;
             let has_recipient = if name == "FireAllClients" {
                 let d = w.d();
@@ -6941,6 +6995,9 @@ fn call_method_routed(
             };
             if w.has_peer && has_recipient {
                 let kind = if w.d().class_of(this).is_some_and(|k| k == "UnreliableRemoteEvent") {
+                    if !remote_xfer::check_unreliable_send(&mut w, target, &payload) {
+                        return none();
+                    }
                     RemoteKind::UnreliableEvent
                 } else {
                     RemoteKind::Event
@@ -7012,7 +7069,7 @@ fn call_method_routed(
 
 /// Lua side of the runtime: everything that yields, plus the signal type.
 const PRELUDE: &str = r##"
-local rs_wait, rs_wait_signal, rs_output, rs_connect, rs_load_module, rs_index, rs_newindex, rs_module_thread, rs_push_ctx, rs_restore_ctx, rs_child_wait, rs_child_wait_done = ...
+local rs_wait, rs_wait_signal, rs_output, rs_connect, rs_load_module, rs_index, rs_newindex, rs_module_thread, rs_push_ctx, rs_restore_ctx, rs_child_wait, rs_child_wait_done, rs_copy_bindable = ...
 local yield, running = coroutine.yield, coroutine.running
 -- A wait where the thread can't yield (called through an engine call: a
 -- GetCore handler run from Rust) fails as the yield would, before it is
@@ -7370,8 +7427,9 @@ function __rs_invoke_callback(cb, ident, owner, ...)
 end
 function __rs_lua_methods.Invoke(self, ...)
     member(self, "BindableFunction", "Invoke")
+    local a = table.pack(rs_copy_bindable(...))
     local cb, ident, owner = __rs_wait_callback(self, "OnInvoke")
-    return __rs_invoke_callback(cb, ident, owner, ...)
+    return rs_copy_bindable(__rs_invoke_callback(cb, ident, owner, table.unpack(a, 1, a.n)))
 end
 function __rs_lua_methods.InvokeServer(self, ...)
     member(self, "RemoteFunction", "InvokeServer")
@@ -7630,7 +7688,22 @@ impl Runtime {
         let inst = lua.create_table()?;
         inst.set(
             "new",
-            lua.create_function(|lua, (class, parent): (String, Value)| {
+            lua.create_function(|lua, args: MultiValue| {
+                let class = match args.get(0) {
+                    None => {
+                        return Err(rt_err("missing argument #1 to 'new' (string expected)"));
+                    }
+                    Some(Value::String(s)) => lua_text(s),
+                    Some(Value::Number(n)) => n.to_string(),
+                    Some(Value::Integer(n)) => n.to_string(),
+                    Some(other) => {
+                        return Err(rt_err(format!(
+                            "invalid argument #1 to 'new' (string expected, got {})",
+                            crate::cmeta::type_name(other)
+                        )));
+                    }
+                };
+                let parent = args.get(1).cloned().unwrap_or(Value::Nil);
                 let class = class.split('\0').next().unwrap_or(&class).to_string();
                 security::check_create(lua, &class)?;
                 if !doc::is_script_creatable(&class) {
@@ -8130,6 +8203,7 @@ impl Runtime {
                 rs_restore_ctx,
                 rs_child_wait,
                 rs_child_wait_done,
+                lua.create_function(clone_bindable_args)?,
             ))?;
         // Roblox's are C functions, and Adonis checks (crates/rustudio-engine/src/cmeta.rs); the
         // prelude's Lua shims stay for anything that calls them directly.
@@ -9874,6 +9948,38 @@ fn child_wait_tick(lua: &Lua, th: Thread, mut cw: Box<ChildWait>) {
     s.timers.last_mut().expect("just scheduled").child_wait = Some(cw);
 }
 
+/// Starts closing this side's DataModel, as a Roblox server does when it
+/// shuts down (Studio: Stop): each game:BindToClose callback runs on its own
+/// thread, at its registrant's identity, with the close reason. The session
+/// keeps stepping until close_pending is false or the shutdown deadline.
+pub fn begin_close(lua: &Lua, reason: &str) -> mlua::Result<()> {
+    let callbacks = {
+        let mut w = world(lua)?;
+        if w.closing {
+            return Ok(());
+        }
+        w.closing = true;
+        std::mem::take(&mut w.close_callbacks)
+    };
+    let reason: Value = lua
+        .load(format!("return Enum.CloseReason.{reason}"))
+        .set_name("=rustudio.close")
+        .eval()
+        .unwrap_or(Value::Nil);
+    for (f, ident) in callbacks {
+        let th = domains::assets_cloud::scene::create_thread(lua, f)?;
+        security::set(&th, ident);
+        world(lua)?.close_threads.push(th.clone());
+        resume(lua, &th, vec![reason.clone()]);
+    }
+    Ok(())
+}
+
+/// Whether a BindToClose callback is still running (yielded).
+pub fn close_pending(lua: &Lua) -> bool {
+    world(lua).is_ok_and(|w| w.close_threads.iter().any(|t| t.status() == ThreadStatus::Resumable))
+}
+
 /// Resumes a coroutine under the script timeout, routing errors to Output.
 pub fn resume(lua: &Lua, th: &Thread, args: Vec<Value>) {
     if th.status() != ThreadStatus::Resumable {
@@ -10118,82 +10224,52 @@ pub(crate) fn start_core_script(lua: &Lua, name: &str, parent: Ref) -> mlua::Res
 
 /// Converts a Lua value for the other VM. Functions, coroutines and other
 /// non-transferable values become nil, as with Roblox remotes.
-pub fn export(v: &Value, depth: usize) -> Xfer {
-    match v {
-        Value::Nil => Xfer::Nil,
-        Value::Boolean(b) => Xfer::Bool(*b),
-        Value::Number(n) => Xfer::Num(*n),
-        Value::Integer(i) => Xfer::Num(*i as f64),
-        Value::String(s) => Xfer::Str(s.as_bytes().to_vec()),
-        Value::Buffer(b) => Xfer::Buffer(b.to_vec()),
-        Value::Vector(_) => Xfer::V3(crate::ltypes::v3_opt(v).map(|x| x.0).unwrap_or_default()),
-        Value::Table(t) if depth < 32 => {
-            let mut out = Vec::new();
-            for (k, v) in t.pairs::<Value, Value>().flatten() {
-                out.push((export(&k, depth + 1), export(&v, depth + 1)));
-            }
-            Xfer::Table(out)
-        }
-        Value::UserData(_) => {
-            if let Some(r) = opt_inst(v) {
-                Xfer::Inst(r)
-            } else if let Some(x) = opt_ud::<LVector3>(v) {
-                Xfer::V3(x.0)
-            } else if let Some(x) = opt_ud::<LVector2>(v) {
-                Xfer::V2(x.0)
-            } else if let Some(x) = opt_ud::<LCFrame>(v) {
-                Xfer::CF(x.0)
-            } else if let Some(x) = opt_ud::<LColor3>(v) {
-                Xfer::C3(x.0)
-            } else if let Some(x) = opt_ud::<LBrickColor>(v) {
-                Xfer::Brick(x.0)
-            } else if let Some(x) = opt_ud::<LUDim>(v) {
-                Xfer::UDim(x)
-            } else if let Some(x) = opt_ud::<LUDim2>(v) {
-                Xfer::UDim2(x)
-            } else if let Some(x) = opt_ud::<LEnumItem>(v) {
-                Xfer::EnumItem(x)
-            } else {
-                Xfer::Nil
-            }
-        }
-        _ => Xfer::Nil,
-    }
-}
-
-/// Rebuilds a transferred value in this VM; `map` turns the sender's
-/// instance refs into ours (unknown instances arrive as nil).
-pub fn import(lua: &Lua, x: &Xfer, map: &dyn Fn(Ref) -> Option<Ref>) -> mlua::Result<Value> {
-    let ud = |u: AnyUserData| Value::UserData(u);
-    Ok(match x {
-        Xfer::Nil => Value::Nil,
-        Xfer::Bool(b) => Value::Boolean(*b),
-        Xfer::Num(n) => Value::Number(*n),
-        Xfer::Str(s) => Value::String(lua.create_string(s)?),
-        Xfer::Buffer(b) => Value::Buffer(lua.create_buffer(b)?),
-        Xfer::Table(items) => {
-            let t = lua.create_table()?;
-            for (k, v) in items {
-                let k = import(lua, k, map)?;
-                if !k.is_nil() {
-                    t.raw_set(k, import(lua, v, map)?)?;
+/// Deep-copies Lua tables (dropping metatables, rejecting cycles) and buffers
+/// for `BindableEvent:Fire` / `BindableFunction:Invoke`, matching Roblox Studio
+/// while preserving Instances, datatypes, and primitives.
+fn clone_bindable_args(lua: &Lua, args: MultiValue) -> mlua::Result<MultiValue> {
+    const MAX_DEPTH: usize = 64;
+    fn copy(
+        lua: &Lua,
+        v: Value,
+        depth: usize,
+        active: &mut HashSet<usize>,
+    ) -> mlua::Result<Value> {
+        match v {
+            Value::Table(t) => {
+                let id = t.to_pointer() as usize;
+                if !active.insert(id) {
+                    return Err(rt_err("tables cannot be cyclic"));
                 }
+                if depth >= MAX_DEPTH {
+                    active.remove(&id);
+                    return Err(rt_err("Maximum table depth exceeded"));
+                }
+                let copy_tbl = lua.create_table()?;
+                let res = (|| -> mlua::Result<()> {
+                    for pair in t.pairs::<Value, Value>() {
+                        let (k, val) = pair?;
+                        let ck = copy(lua, k, depth + 1, active)?;
+                        let cv = copy(lua, val, depth + 1, active)?;
+                        copy_tbl.raw_set(ck, cv)?;
+                    }
+                    Ok(())
+                })();
+                active.remove(&id);
+                res?;
+                Ok(Value::Table(copy_tbl))
             }
-            Value::Table(t)
+            Value::Buffer(b) => Ok(Value::Buffer(lua.create_buffer(b.to_vec())?)),
+            other => Ok(other),
         }
-        Xfer::Inst(r) => match map(*r) {
-            Some(m) => inst_value(lua, m)?,
-            None => Value::Nil,
-        },
-        Xfer::V3(v) => LVector3(*v).into_value(),
-        Xfer::V2(v) => ud(lua.create_userdata(LVector2(*v))?),
-        Xfer::CF(c) => LCFrame(*c).into_lua(lua)?,
-        Xfer::C3(c) => ud(lua.create_userdata(LColor3(*c))?),
-        Xfer::Brick(b) => ud(lua.create_userdata(LBrickColor(*b))?),
-        Xfer::UDim(u) => ud(lua.create_userdata(*u)?),
-        Xfer::UDim2(u) => ud(lua.create_userdata(*u)?),
-        Xfer::EnumItem(e) => ud(lua.create_userdata(e.clone())?),
-    })
+    }
+    if !args.iter().any(|v| matches!(v, Value::Table(_) | Value::Buffer(_))) {
+        return Ok(args);
+    }
+    let mut active = HashSet::new();
+    args.into_iter()
+        .map(|v| copy(lua, v, 0, &mut active))
+        .collect()
 }
 
 /// Coroutines waiting in InvokeServer / InvokeClient, by request id.
@@ -10292,7 +10368,8 @@ impl Runtime {
                 if target.is_some() && world(lua)?.side != Side::Server {
                     return Err(rt_err("InvokeClient can only be called from the server"));
                 }
-                let payload: Vec<Xfer> = it.map(|v| export(&v, 0)).collect();
+                let rest: Vec<Value> = it.collect();
+                let payload = export_args(rest.iter())?;
                 let id = {
                     let mut inv = lua
                         .app_data_mut::<Invokes>()
@@ -10321,11 +10398,15 @@ impl Runtime {
                 let id = it.next().and_then(|v| num(&v)).unwrap_or(0.0) as u64;
                 let ok = matches!(it.next(), Some(Value::Boolean(true)));
                 let target = it.next().and_then(|v| opt_inst(&v));
-                let payload: Vec<Xfer> = it.map(|v| export(&v, 0)).collect();
+                let rest: Vec<Value> = it.collect();
+                let (reply_ok, payload) = match export_args(rest.iter()) {
+                    Ok(p) => (ok, p),
+                    Err(e) => (false, vec![Xfer::Str(error_message(&e).into_bytes().into_boxed_slice())]),
+                };
                 world(lua)?.outbox.push(RemoteMsg {
                     inst: Ref::none(),
                     target,
-                    kind: RemoteKind::Reply(id, ok),
+                    kind: RemoteKind::Reply(id, reply_ok),
                     args: payload,
                 });
                 Ok(())
@@ -10520,7 +10601,7 @@ impl Runtime {
         if ids.is_empty() {
             return;
         }
-        let err_args = [Xfer::Str(reason.as_bytes().to_vec())];
+        let err_args = [Xfer::Str(reason.as_bytes().into())];
         for id in ids {
             self.finish_invoke(id, false, &err_args, &|_| None);
         }
@@ -12834,7 +12915,17 @@ mod legacy_tests {
         rt.enter(w);
         rt.bind_globals().unwrap();
         rt.run_script(s);
-        rt.step(1.0 / 60.0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            rt.step(1.0 / 60.0);
+            let done = world(&rt.lua)
+                .ok()
+                .is_some_and(|w| w.output.iter().any(|(_, t)| t.starts_with("animator ")));
+            if done || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let out = rt.leave().output;
         let has = |p: &str| out.iter().any(|(_, t)| t.starts_with(p));
         assert!(
@@ -13695,7 +13786,7 @@ mod weld_offset_tests {
         let req_id = rt.lua.app_data_ref::<Invokes>().and_then(|i| i.waiting.keys().next().copied());
         assert!(req_id.is_some(), "InvokeServer should register a pending invoke");
         rt.apply_destroy(holder);
-        rt.finish_invoke(req_id.unwrap(), true, &[Xfer::Str(b"ok".to_vec())], &|r| Some(r));
+        rt.finish_invoke(req_id.unwrap(), true, &[Xfer::Str(b"ok".as_slice().into())], &|r| Some(r));
         let out = rt.leave().output;
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert!(!out.iter().any(|(_, s)| s.contains("RESUMED")), "destroyed script should not resume after invoke: {out:?}");
@@ -14168,6 +14259,7 @@ mod weld_offset_tests {
             head: Vec::new(),
             animations: Vec::new(),
             emotes: Vec::new(),
+            spawn_effect: None,
             skipped: Vec::new(),
         });
         rt.enter(w);
@@ -15344,5 +15436,200 @@ mod weld_offset_tests {
         assert!(w.output.iter().all(|(l, _)| *l != Level::Error), "{:?}", w.output);
         assert_eq!(line(&w.output, "BIND"), "10 5", "{:?}", w.output);
         assert_eq!(line(&w.output, "POSED"), "10 11", "{:?}", w.output);
+    }
+
+    #[test]
+    fn engine_api_parity() {
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        let _ws = d.dom.insert(root, InstanceBuilder::new("Workspace").with_name("Workspace"));
+        let sss = d.dom.insert(root, InstanceBuilder::new("ServerScriptService").with_name("ServerScriptService"));
+        let script = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("Parity").with_property(
+                "Source",
+                r#"
+                -- 1. BindableEvent and BindableFunction deep-copy tables and strip metatables
+                local b = Instance.new("BindableEvent")
+                local t = setmetatable({{1}}, {__index = {k = 1}})
+                local ev_res = ""
+                b.Event:Connect(function(x)
+                    ev_res = tostring(x == t) .. " " .. tostring(getmetatable(x) ~= nil) .. " " .. tostring(x.k) .. " " .. tostring(x[1] == t[1]) .. " " .. tostring(x[1][1])
+                end)
+                b:Fire(t)
+                print("BE", ev_res)
+
+                local bf = Instance.new("BindableFunction")
+                bf.OnInvoke = function(x)
+                    return x == t, getmetatable(x) ~= nil, x.k, setmetatable({v = 42}, {__index = {m = 9}})
+                end
+                local eq, has_mt, k, ret = bf:Invoke(t)
+                print("BF", eq, has_mt, k, getmetatable(ret) ~= nil, ret.v, ret.m)
+
+                -- 1b. Bindable cyclic tables error, buffers copy, and Invoke snapshots before waiting
+                local cyc = {}
+                cyc.self = cyc
+                local ok_cf, err_cf = pcall(function() b:Fire(cyc) end)
+                local ok_ci, err_ci = pcall(function() bf:Invoke(cyc) end)
+                bf.OnInvoke = function() return cyc end
+                local ok_cr, err_cr = pcall(function() bf:Invoke() end)
+                print("CYC",
+                    not ok_cf and tostring(err_cf):find("tables cannot be cyclic", 1, true) ~= nil,
+                    not ok_ci and tostring(err_ci):find("tables cannot be cyclic", 1, true) ~= nil,
+                    not ok_cr and tostring(err_cr):find("tables cannot be cyclic", 1, true) ~= nil
+                )
+
+                local src_buf = buffer.fromstring("abc")
+                bf.OnInvoke = function(buf)
+                    buffer.writeu8(buf, 0, string.byte("X"))
+                    return buf
+                end
+                local out_buf = bf:Invoke(src_buf)
+                buffer.writeu8(out_buf, 1, string.byte("Y"))
+                local be_buf_ok = false
+                local b2 = Instance.new("BindableEvent")
+                b2.Event:Connect(function(buf)
+                    buffer.writeu8(buf, 2, string.byte("Z"))
+                    be_buf_ok = buffer.tostring(buf) == "abZ"
+                end)
+                b2:Fire(src_buf)
+                print("BUF", buffer.tostring(src_buf), buffer.tostring(out_buf), be_buf_ok)
+
+                local delayed = Instance.new("BindableFunction")
+                local payload = { n = 1 }
+                task.spawn(function()
+                    print("SNAP", delayed:Invoke(payload))
+                end)
+                payload.n = 99
+                delayed.OnInvoke = function(arg) return arg.n end
+
+                -- 2. Setting Name to same value does not fire Changed
+                local p = Instance.new("Part")
+                local name_fires = 0
+                p:GetPropertyChangedSignal("Name"):Connect(function() name_fires += 1 end)
+                p.Name = "Part"
+                p.Name = "NewName"
+                p.Name = "NewName"
+                print("NAME", name_fires)
+
+                -- 3. Vector3.zero.Unit is NaN
+                local u = Vector3.zero.Unit
+                print("UNIT", u.X ~= u.X, u.Y ~= u.Y, u.Z ~= u.Z)
+
+                -- 4. BasePart.Size clamps to [0.001, 2048]
+                p.Size = Vector3.zero
+                local lo_ok = math.abs(p.Size.X - 0.001) < 1e-5 and math.abs(p.Size.Y - 0.001) < 1e-5 and math.abs(p.Size.Z - 0.001) < 1e-5
+                p.Size = Vector3.new(-5, 5000, 10)
+                local hi_ok = math.abs(p.Size.X - 0.001) < 1e-5 and math.abs(p.Size.Y - 2048) < 1e-5 and math.abs(p.Size.Z - 10) < 1e-5
+                print("SIZE", lo_ok, hi_ok)
+
+                -- 5. IntValue rounds
+                local iv = Instance.new("IntValue")
+                iv.Value = 3.7
+                local pos_r = iv.Value
+                iv.Value = -3.7
+                local neg_r = iv.Value
+                print("INT", pos_r, neg_r)
+
+                -- 6. RBX attribute requires CoreScript permission
+                local ok_rbx, err_rbx = pcall(function() p:SetAttribute("RBXthing", 1) end)
+                print("RBX", ok_rbx, tostring(err_rbx):find("Attempt to assign attribute RBXthing. CoreScript permission required", 1, true) ~= nil)
+
+                -- 7. Orientation has no -0
+                p.CFrame = CFrame.Angles(0, math.rad(90), 0)
+                print("ORI", tostring(p.Orientation))
+
+                -- 8. Error message parity
+                local function err_of(f)
+                    local ok, e = pcall(f)
+                    return ok, tostring(e)
+                end
+                local o1, e1 = err_of(function() Instance.new() end)
+                local o2, e2 = err_of(function() p.Name = "Part" p.Parent = p end)
+                local o3, e3 = err_of(function() p.Material = "NotAMaterial" end)
+                local o4, e4 = err_of(function() p:SetAttribute("t", {}) end)
+                local o5, e5 = err_of(function() p:SetAttribute("a b", 1) end)
+                local o6, e6 = err_of(function() NumberRange.new(2, 1) end)
+                print("ERRS",
+                    not o1 and e1:find("missing argument #1 to 'new' (string expected)", 1, true) ~= nil,
+                    not o2 and e2:find("Attempt to set Part as its own parent", 1, true) ~= nil,
+                    not o3 and e3:find('Unable to assign property Material. Invalid value "NotAMaterial" for enum Material', 1, true) ~= nil,
+                    not o4 and e4:find("Array is not a supported attribute type", 1, true) ~= nil,
+                    not o5 and e5:find('Attribute name contains illegal character \' \' ("a b")', 1, true) ~= nil,
+                    not o6 and e6:find("NumberRange: invalid range", 1, true) ~= nil
+                )
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(script);
+        rt.dispatch();
+        rt.step(1.0 / 60.0);
+        let w = rt.leave();
+        assert!(w.output.iter().all(|(l, _)| *l != Level::Error), "{:?}", w.output);
+        assert_eq!(line(&w.output, "BE"), "false false nil false 1", "{:?}", w.output);
+        assert_eq!(line(&w.output, "BF"), "false false nil false 42 nil", "{:?}", w.output);
+        assert_eq!(line(&w.output, "CYC"), "true true true", "{:?}", w.output);
+        assert_eq!(line(&w.output, "BUF"), "abc XYc true", "{:?}", w.output);
+        assert_eq!(line(&w.output, "SNAP"), "1", "{:?}", w.output);
+        assert_eq!(line(&w.output, "NAME"), "1", "{:?}", w.output);
+        assert_eq!(line(&w.output, "UNIT"), "true true true", "{:?}", w.output);
+        assert_eq!(line(&w.output, "SIZE"), "true true", "{:?}", w.output);
+        assert_eq!(line(&w.output, "INT"), "4 -4", "{:?}", w.output);
+        assert_eq!(line(&w.output, "RBX"), "false true", "{:?}", w.output);
+        assert_eq!(line(&w.output, "ORI"), "0, 90, 0", "{:?}", w.output);
+        assert_eq!(line(&w.output, "ERRS"), "true true true true true true", "{:?}", w.output);
+    }
+
+    #[test]
+    fn bind_to_close_runs_yielding_callbacks() {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("Closer").with_property(
+                "Source",
+                "game:BindToClose(function(reason)
+                    print('close begins', reason)
+                    task.wait(0.25)
+                    print('close saved')
+                    print('rebind', pcall(game.BindToClose, game, function() end))
+                end)"
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        rt.step(1.0 / 60.0);
+        super::begin_close(&rt.lua, "DeveloperShutdown").unwrap();
+        assert!(super::close_pending(&rt.lua), "the callback is waiting");
+        let mut frames = 0;
+        while super::close_pending(&rt.lua) && frames < 120 {
+            rt.step(1.0 / 60.0);
+            frames += 1;
+        }
+        assert!(!super::close_pending(&rt.lua), "finished within {frames} frames");
+        let out: Vec<String> = rt.leave().output.into_iter().map(|(_, s)| s).collect();
+        let has = |p: &str| out.iter().any(|l| l.starts_with(p));
+        assert!(has("close begins Enum.CloseReason.DeveloperShutdown"), "{out:?}");
+        assert!(has("close saved"), "{out:?}");
+        assert!(has("rebind false BindToClose failed because the model is already being closed."), "{out:?}");
+    }
+
+    #[test]
+    fn bind_to_close_is_server_only() {
+        let mut d = Document::new_place();
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(std::mem::replace(&mut d, Document::new_place()), RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let err = rt.lua.load("game:BindToClose(function() end)").exec().unwrap_err().to_string();
+        assert!(err.contains("BindToClose can only be called on the server."), "{err}");
     }
 }
