@@ -188,6 +188,9 @@ impl Editor {
                         self.plugins.native_mut().set_widget_open(pid, open);
                     }
                 }
+                NativePluginRequest::SetNativeWidgetOpen { native_id, open } => {
+                    self.plugins.native_mut().set_widget_open(native_id, open);
+                }
                 NativePluginRequest::SetTool(tool) => {
                     self.tool = tool;
                 }
