@@ -1472,3 +1472,4 @@ fn drain_render_thread() {
         eprintln!("rustudio: a GPU worker was still busy at exit");
     }
 }
+pub mod ruanimator;
