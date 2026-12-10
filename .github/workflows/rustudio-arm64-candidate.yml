@@ -1,0 +1,144 @@
+"name: Rustudio experimental ARM64 APK
+
+on:
+  push:
+    branches:
+      - validation/ruanimator-b6cf083-tests
+    paths:
+      - .github/workflows/rustudio-arm64-candidate.yml
+      - rustudio-candidate-b6cf0839696caa95a9d93e58602aff63d106a4fc.patch
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rustudio-arm64-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  UPSTREAM_SHA: 3a2451053f0f9ad53fabc99cb82fa96d197a3f7f
+  PATCH_SHA: 69533102d5cac371bf832ac74df153a0cc23cbdb03e1206e7d59f574921bc7e9
+  PATCH_FILE: rustudio-candidate-b6cf0839696caa95a9d93e58602aff63d106a4fc.patch
+
+jobs:
+  candidate-tests:
+    if: github.ref == 'refs/heads/validation/ruanimator-b6cf083-tests'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out validation payload
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: payload
+          persist-credentials: false
+      - name: Check out pinned upstream base
+        uses: actions/checkout@v5
+        with:
+          repository: rustudio-org/rustudio
+          ref: ${{ env.UPSTREAM_SHA }}
+          path: candidate
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify and apply pinned patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          PATCH="$GITHUB_WORKSPACE/payload/$PATCH_FILE"
+          test "$(git -C candidate rev-parse HEAD)" = "$UPSTREAM_SHA"
+          printf '%s  %s\n' "$PATCH_SHA" "$PATCH" | sha256sum --check
+          git -C candidate apply --check "$PATCH"
+          git -C candidate apply "$PATCH"
+      - name: Install Linux test dependencies
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libudev-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: candidate -> target
+      - name: Test animation editor
+        working-directory: candidate
+        run: cargo test --locked -p rustudio --lib anim_editor::
+      - name: Test RuANIMATOR registration and default dock
+        working-directory: candidate
+        run: cargo test --locked -p rustudio --lib plugin_host::tests::all_rust_builtin_suite_plugins_register_toggle_and_coordinate_with_choices
+
+  android-arm64:
+    needs: candidate-tests
+    if: github.ref == 'refs/heads/validation/ruanimator-b6cf083-tests'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out validation payload
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: payload
+          persist-credentials: false
+      - name: Check out pinned upstream base
+        uses: actions/checkout@v5
+        with:
+          repository: rustudio-org/rustudio
+          ref: ${{ env.UPSTREAM_SHA }}
+          path: candidate
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify and apply pinned patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          PATCH="$GITHUB_WORKSPACE/payload/$PATCH_FILE"
+          test "$(git -C candidate rev-parse HEAD)" = "$UPSTREAM_SHA"
+          printf '%s  %s\n' "$PATCH_SHA" "$PATCH" | sha256sum --check
+          git -C candidate apply --check "$PATCH"
+          git -C candidate apply "$PATCH"
+      - name: Install Android build dependencies
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libudev-dev unzip
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: candidate -> target
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android NDK 27 and SDK 35
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018"
+      - name: Build Android ARM64 APK
+        working-directory: candidate
+        run: |
+          chmod +x tools/android/build-apk.sh
+          tools/android/build-apk.sh --arm64
+      - name: Verify APK contents, ABI and signature
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="$(find target/android -maxdepth 1 -type f -name 'rustudio-*-arm64-v8a.apk' -print -quit)"
+          test -n "$APK" && test -f "$APK"
+          unzip -tq "$APK"
+          unzip -Z1 "$APK" | grep -qx 'classes.dex'
+          unzip -Z1 "$APK" | grep -qx 'assets/resources/api-dump.json'
+          unzip -Z1 "$APK" | grep -qx 'lib/arm64-v8a/librustudio_android.so'
+          ABIS="$(unzip -Z1 "$APK" | awk -F/ '$1 == "lib" && NF == 3 && $3 ~ /\.so$/ {print $2}' | sort -u)"
+          test "$ABIS" = 'arm64-v8a'
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$APK" | sed -n '1p'
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$APK"
+          sha256sum "$APK"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-arm64-experimental-not-validated-${{ github.sha }}
+          path: candidate/target/android/rustudio-*-arm64-v8a.apk
+          retention-days: 14
+"
