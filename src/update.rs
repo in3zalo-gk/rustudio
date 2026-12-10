@@ -98,7 +98,7 @@ impl Updater {
     pub fn start() -> Self {
         let stage = Arc::new(Mutex::new(Stage::Checking { manual: false }));
         // RUSTUDIO_NO_UPDATE_CHECK / RUSTUDIO_UI_SHOTS, or the rustudio option.
-        let off = cfg!(target_os = "ios") || !rustudio_core::rustudio_settings::update_check();
+        let off = cfg!(any(target_os = "ios", target_os = "android")) || !rustudio_core::rustudio_settings::update_check();
         if off {
             *stage.lock().unwrap() = Stage::Current;
         } else {
@@ -110,7 +110,7 @@ impl Updater {
     /// Manually checks for an update right now, clearing any active snooze and
     /// displaying checking / up-to-date / error feedback.
     pub fn check_now(&mut self) {
-        if cfg!(target_os = "ios") {
+        if cfg!(any(target_os = "ios", target_os = "android")) {
             return;
         }
         self.hidden = false;
