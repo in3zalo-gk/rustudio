@@ -62,13 +62,11 @@ impl NativePlugin for RuAnimatorPlugin {
 
     fn render_widget(&mut self, ui: &mut Ui, ctx: &mut NativeHostCtx<'_>) {
         ui.heading("RuANIMATOR");
-        ui.label("Painel independente do Animation Editor upstream.");
+        ui.label("A superfície de edição usa o estado compartilhado do Animation Editor.");
         ui.separator();
         ui.label(format!("Documento: {}", ctx.doc.title));
-        ui.label(format!("Em reprodução: {}", if ctx.is_playing { "sim" } else { "não" }));
         ui.add_space(8.0);
-        ui.label("Integração visível do widget r4 ativa.");
-        ui.label("Ainda falta ligar edição de trilhas de propriedades à timeline, ao histórico e à serialização do clip.");
+        ui.label("O editor Animation Editor não está carregado; habilite-o para acessar timeline e edição.");
     }
 }
 
