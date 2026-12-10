@@ -6,7 +6,7 @@ on:
       - validation/ruanimator-b6cf083-tests
     paths:
       - .github/workflows/rustudio-arm64-candidate.yml
-      - rustudio-candidate-b6cf0839696caa95a9d93e58602aff63d106a4fc.patch
+      - ruanimator-timeline-playback-20261210.patch
   workflow_dispatch:
 
 permissions:
@@ -20,8 +20,8 @@ env:
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
   UPSTREAM_SHA: 3a2451053f0f9ad53fabc99cb82fa96d197a3f7f
-  PATCH_SHA: 69533102d5cac371bf832ac74df153a0cc23cbdb03e1206e7d59f574921bc7e9
-  PATCH_FILE: rustudio-candidate-b6cf0839696caa95a9d93e58602aff63d106a4fc.patch
+  PATCH_SHA: a0e35b5d6eb6947015b86ec622e181d29fa9502bce51644e061f4d05bcfd6789
+  PATCH_FILE: ruanimator-timeline-playback-20261210.patch
 
 jobs:
   candidate-tests:
