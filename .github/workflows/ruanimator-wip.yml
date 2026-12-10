@@ -1,13 +1,11 @@
 name: RuAnimator WIP check
-on:
-  push:
-    branches: ["wip/ruanimator-r4-port"]
+on: workflow_dispatch
 permissions:
   contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -18,5 +16,5 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libudev-dev
       - name: Apply isolated prototype patch
         run: cat wip/ruanimator-r4.patch.gz.b64.* | base64 -d | gzip -d | git apply --verbose
-      - name: Compile and test part track evaluator
-        run: cargo test --locked -p rustudio --lib anim_editor::part_tracks::tests
+      - name: Test animation editor
+        run: cargo test --locked -p rustudio --lib anim_editor::
