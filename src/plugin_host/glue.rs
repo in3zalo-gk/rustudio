@@ -497,16 +497,7 @@ impl Editor {
         let is_playing = self.game.is_playing();
         let play_side = self.native_play_side_label();
         let interactive = self.harness.plain();
-        // RuANIMATOR is a dedicated dock placement, but its editing surface is
-        // the upstream Animation Editor itself. Render that plugin against its
-        // existing state instead of creating a second editor or a fake timeline.
-        // This keeps clips, selection, undo, playback and serialization shared.
-        let render_id = if native_id == crate::anim_editor::ruanimator_host::PLUGIN_ID {
-            crate::anim_editor::host::PLUGIN_ID
-        } else {
-            native_id
-        };
-        if let Some(hosted) = self.plugins.native_mut().find_mut(render_id) {
+        if let Some(hosted) = self.plugins.native_mut().find_mut(native_id) {
             let mut ctx = NativeHostCtx {
                 doc: &mut self.game.doc,
                 cam: &mut self.game.cam,
@@ -516,21 +507,8 @@ impl Editor {
                 requests: &mut reqs,
             };
             hosted.plugin.render_widget(ui, &mut ctx);
-        } else if render_id != native_id {
-            // Keep a useful explanation if the built-in editor was disabled.
-            if let Some(hosted) = self.plugins.native_mut().find_mut(native_id) {
-                let mut ctx = NativeHostCtx {
-                    doc: &mut self.game.doc,
-                    cam: &mut self.game.cam,
-                    is_playing,
-                    play_side,
-                    interactive,
-                    requests: &mut reqs,
-                };
-                hosted.plugin.render_widget(ui, &mut ctx);
-            }
         }
-        self.apply_native_plugin_requests(Some(render_id), reqs);
+        self.apply_native_plugin_requests(Some(native_id), reqs);
     }
 
     /// Routes a completed file dialog back to the modular native plugin that
