@@ -97,6 +97,7 @@ pub enum Action {
 impl Updater {
     pub fn start() -> Self {
         let stage = Arc::new(Mutex::new(Stage::Checking { manual: false }));
+        // The Android fork never prompts for upstream updates; other platforms keep their existing settings.
         // RUSTUDIO_NO_UPDATE_CHECK / RUSTUDIO_UI_SHOTS, or the rustudio option.
         let off = cfg!(any(target_os = "ios", target_os = "android")) || !rustudio_core::rustudio_settings::update_check();
         if off {
