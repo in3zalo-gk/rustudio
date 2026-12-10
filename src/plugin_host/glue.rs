@@ -369,18 +369,9 @@ impl Editor {
         let is_playing = self.game.is_playing();
         let play_side = self.native_play_side_label();
         let interactive = self.harness.plain();
-        let ru_animator_open = self
-            .plugins
-            .native()
-            .find(crate::anim_editor::ruanimator_host::PLUGIN_ID)
-            .is_some_and(|hosted| hosted.widget_open);
         for hosted in self.plugins.native_mut().loaded_mut() {
             let mut r = Vec::new();
-            let widget_open = if hosted.meta.id == crate::anim_editor::host::PLUGIN_ID {
-                hosted.widget_open || ru_animator_open
-            } else {
-                hosted.widget_open
-            };
+            let widget_open = hosted.widget_open;
             let mut ctx = NativeHostCtx {
                 doc: &mut self.game.doc,
                 cam: &mut self.game.cam,
