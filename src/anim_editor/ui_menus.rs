@@ -740,6 +740,17 @@ pub fn show_settings_menu(ui: &mut Ui, state: &mut EditorState) {
         settings_changed = true;
     }
 
+    ui.separator();
+    let part_tracks_label = if state.part_tracks_window_open {
+        "✔ Part property tracks"
+    } else {
+        "   Part property tracks"
+    };
+    if ui.button(part_tracks_label).clicked() {
+        state.part_tracks_window_open = !state.part_tracks_window_open;
+        ui.close();
+    }
+
     if settings_changed {
         let _ = state.settings.save();
     }

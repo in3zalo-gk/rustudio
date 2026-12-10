@@ -201,6 +201,20 @@ fn b64_decode(input: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn with_part_preview_baseline<T>(
+    doc: &mut Document,
+    preview: &mut crate::anim_editor::part_tracks::PartPropertyPreview,
+    serialize: impl FnOnce(&mut Document) -> T,
+) -> T {
+    let suspension = preview.suspend_for_serialization(doc);
+    let result = serialize(doc);
+    crate::anim_editor::part_tracks::PartPropertyPreview::resume_after_serialization(
+        doc,
+        suspension,
+    );
+    result
+}
+
 fn persist_recovery_backup(
     doc: &Document,
     rig: &crate::anim_editor::state::RigCache,
@@ -454,6 +468,7 @@ pub fn plugin_entry() -> NativePluginEntry {
 #[derive(Default)]
 pub struct AnimationEditorPlugin {
     pub state: AnimationEditor,
+    pub(crate) part_property_preview: crate::anim_editor::part_tracks::PartPropertyPreview,
     publish_tx: Option<Sender<PublishMsg>>,
     publish_rx: Option<Receiver<PublishMsg>>,
     last_autosave_check_at: f64,
@@ -605,13 +620,17 @@ impl AnimationEditorPlugin {
             self.step_rig(doc);
             if let Some(cur) = self.state.animation_data.clone() {
                 let ts = now_secs().max(0.0) as u64;
-                let _ = rig::save_clip_to_anim_saves_at(
-                    doc,
-                    &mut self.state.rig_cache,
-                    &cur,
-                    AUTOMATIC_SAVE_NAME,
-                    ts,
-                );
+                let preview = &mut self.part_property_preview;
+                let rig_cache = &mut self.state.rig_cache;
+                let _ = with_part_preview_baseline(doc, preview, |doc| {
+                    rig::save_clip_to_anim_saves_at(
+                        doc,
+                        rig_cache,
+                        &cur,
+                        AUTOMATIC_SAVE_NAME,
+                        ts,
+                    )
+                });
             }
             self.state
                 .toast
@@ -650,13 +669,17 @@ impl AnimationEditorPlugin {
             return false;
         }
         let ts = now.max(0.0) as u64;
-        if rig::save_clip_to_anim_saves_at(
-            doc,
-            &mut self.state.rig_cache,
-            &data,
-            AUTOMATIC_SAVE_NAME,
-            ts,
-        )
+        let preview = &mut self.part_property_preview;
+        let rig_cache = &mut self.state.rig_cache;
+        if with_part_preview_baseline(doc, preview, |doc| {
+            rig::save_clip_to_anim_saves_at(
+                doc,
+                rig_cache,
+                &data,
+                AUTOMATIC_SAVE_NAME,
+                ts,
+            )
+        })
         .is_ok()
         {
             persist_recovery_backup(doc, &self.state.rig_cache, &data, ts);
@@ -719,6 +742,8 @@ impl AnimationEditorPlugin {
     /// "Automatic Save" when dirty, restores rest poses, and clears active state.
     /// Returns false and preserves the current editor state if autosaving fails.
     pub fn release(&mut self, doc: &mut Document) -> bool {
+        // End the live preview even if autosave fails and editor state is retained.
+        self.part_property_preview.restore(doc);
         if self.state.is_dirty && !self.write_autosave(doc, now_secs()) {
             self.state.toast.show_notice(
                 "Autosave failed; unsaved animation kept in the editor",
@@ -796,6 +821,9 @@ impl AnimationEditorPlugin {
         };
         match loaded {
             Ok(data) => {
+                // The snapshots belong to the outgoing clip. Restore before
+                // loading so same-target channels establish a fresh baseline.
+                self.part_property_preview.restore(doc);
                 ops::load_animation_data(&mut self.state, data);
                 self.state.active_clip_ref = Some(anim_ref);
                 self.step_rig(doc);
@@ -819,10 +847,18 @@ impl AnimationEditorPlugin {
             if self.state.rig_cache.root_ref.is_some() {
                 rig::step_rig_animation(doc, &self.state.rig_cache, data, tick);
             }
-            // Part-property preview remains disabled until all lifecycle paths
-            // safely restore the original document properties. Track persistence
-            // and editing are not implemented yet.
         }
+        let tracks = self
+            .state
+            .animation_data
+            .as_ref()
+            .map(|data| data.part_tracks.as_slice());
+        playback::sync_part_track_preview(
+            doc,
+            &mut self.part_property_preview,
+            tracks,
+            self.state.playback.playhead,
+        );
     }
 
     fn handle_menu_cmd(&mut self, cmd: MenuCommand, ctx: &mut NativeHostCtx<'_>) {
@@ -837,13 +873,11 @@ impl AnimationEditorPlugin {
                     let name = data.metadata.name.clone();
                     let now = now_secs();
                     let ts = now.max(0.0) as u64;
-                    match rig::save_clip_to_anim_saves_at(
-                        ctx.doc,
-                        &mut self.state.rig_cache,
-                        &data,
-                        &name,
-                        ts,
-                    ) {
+                    let preview = &mut self.part_property_preview;
+                    let rig_cache = &mut self.state.rig_cache;
+                    match with_part_preview_baseline(ctx.doc, preview, |doc| {
+                        rig::save_clip_to_anim_saves_at(doc, rig_cache, &data, &name, ts)
+                    }) {
                         Ok(saved_ref) => {
                             persist_recovery_backup(ctx.doc, &self.state.rig_cache, &data, ts);
                             let fp = animation_fingerprint(&data);
@@ -872,13 +906,11 @@ impl AnimationEditorPlugin {
                 if let Some(data) = self.state.animation_data.clone() {
                     let now = now_secs();
                     let ts = now.max(0.0) as u64;
-                    match rig::save_clip_to_anim_saves_at(
-                        ctx.doc,
-                        &mut self.state.rig_cache,
-                        &data,
-                        &name,
-                        ts,
-                    ) {
+                    let preview = &mut self.part_property_preview;
+                    let rig_cache = &mut self.state.rig_cache;
+                    match with_part_preview_baseline(ctx.doc, preview, |doc| {
+                        rig::save_clip_to_anim_saves_at(doc, rig_cache, &data, &name, ts)
+                    }) {
                         Ok(saved_ref) => {
                             persist_recovery_backup(ctx.doc, &self.state.rig_cache, &data, ts);
                             let fp = animation_fingerprint(&data);
@@ -901,6 +933,7 @@ impl AnimationEditorPlugin {
                 }
             }
             MenuCommand::CreateNew(name) => {
+                self.part_property_preview.restore(ctx.doc);
                 clear_recovery_backup(ctx.doc, &self.state.rig_cache.root_name);
                 self.reset_autosave_tracking();
                 self.state.active_clip_ref = None;
@@ -1071,6 +1104,7 @@ impl AnimationEditorPlugin {
         match outcome {
             DialogOutcome::None => {}
             DialogOutcome::CreateNew(name) => {
+                self.part_property_preview.restore(ctx.doc);
                 self.state.active_clip_ref = None;
                 ops::create_new_animation(&mut self.state, name);
                 self.step_rig(ctx.doc);
@@ -1121,6 +1155,7 @@ impl AnimationEditorPlugin {
                 };
                 match imported {
                     Ok(data) => {
+                        self.part_property_preview.restore(ctx.doc);
                         ops::load_animation_data(&mut self.state, data);
                         self.state.active_clip_ref = None;
                         self.state.is_dirty = true;
@@ -1264,6 +1299,71 @@ impl NativePlugin for AnimationEditorPlugin {
 
         let dt = ui.ctx().input(|i| i.stable_dt).min(0.1);
         let res = ui_main::show_animation_editor_panel(ui, &mut self.state, ctx.is_playing, dt);
+
+        // Keep part-property authoring in the same native editor session. Stage
+        // edits on a clone so one completed UI change becomes one undo waypoint.
+        let mut part_tracks_changed = false;
+        let mut part_tracks_playhead_changed = false;
+        if self.state.part_tracks_window_open {
+            let mut staged_animation = self.state.animation_data.clone();
+            let mut staged_playhead = self.state.playback.playhead;
+            let previous_selected_target = self.state.selected_part_track;
+            let mut selected_target = self.state.selected_part_track;
+            let mut selected_keyframe = self.state.selected_part_keyframe;
+            let read_only = self.state.read_only;
+            let mut window_open = self.state.part_tracks_window_open;
+            egui::Window::new("Part property tracks")
+                .id(egui::Id::new("ruanimator_part_property_tracks"))
+                .default_size([380.0, 480.0])
+                .default_pos(egui::pos2(24.0, 84.0))
+                .open(&mut window_open)
+                .show(ui.ctx(), |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        if let Some(animation) = staged_animation.as_mut() {
+                            part_tracks_changed = crate::anim_editor::ui_part_tracks::show_part_tracks_editor(
+                                ui,
+                                ctx.doc,
+                                animation,
+                                &mut staged_playhead,
+                                read_only,
+                                &mut selected_target,
+                                &mut selected_keyframe,
+                            );
+                        } else {
+                            ui.heading("Part properties");
+                            ui.label("Abra uma animação para criar trilhas de propriedades.");
+                        }
+                    });
+                });
+            self.state.part_tracks_window_open = window_open;
+            self.state.selected_part_track = selected_target;
+            self.state.selected_part_keyframe = selected_keyframe;
+            part_tracks_playhead_changed = staged_playhead != self.state.playback.playhead;
+            self.state.playback.playhead = staged_playhead;
+
+            if selected_target != previous_selected_target {
+                if let Some(target) = selected_target {
+                    ctx.doc.selection = vec![target];
+                    self.state.last_synced_selection = ctx.doc.selection.clone();
+                }
+            }
+            if part_tracks_changed && !read_only {
+                if let Some(animation) = staged_animation {
+                    let pointer_down = ui.ctx().input(|input| input.pointer.any_down());
+                    if !self.state.part_tracks_undo_open {
+                        crate::anim_editor::history::add_waypoint(&mut self.state);
+                        self.state.part_tracks_undo_open = pointer_down;
+                    }
+                    self.state.animation_data = Some(animation);
+                } else {
+                    part_tracks_changed = false;
+                }
+            }
+        }
+        if !ui.ctx().input(|input| input.pointer.any_down()) {
+            self.state.part_tracks_undo_open = false;
+        }
+
         if res.open_ru_animator {
             ctx.requests.push(NativePluginRequest::SetNativeWidgetOpen {
                 native_id: crate::anim_editor::ruanimator_host::PLUGIN_ID,
@@ -1283,7 +1383,7 @@ impl NativePlugin for AnimationEditorPlugin {
             ui.ctx().request_repaint();
         }
 
-        if res.needs_rig_step {
+        if res.needs_rig_step || part_tracks_changed || part_tracks_playhead_changed {
             self.step_rig(ctx.doc);
         }
         if res.focus_face_camera {
@@ -1415,6 +1515,7 @@ impl NativePlugin for AnimationEditorPlugin {
             TAG_IMPORT_RBXM => {
                 match serialization::import_clip_from_rbxm(&path, self.state.frame_rate) {
                     Ok(data) => {
+                        self.part_property_preview.restore(ctx.doc);
                         ops::load_animation_data(&mut self.state, data);
                         self.state.active_clip_ref = None;
                         self.state.is_dirty = true;
@@ -1491,6 +1592,7 @@ impl NativePlugin for AnimationEditorPlugin {
                     self.state.frame_rate,
                 ) {
                     Ok(data) => {
+                        self.part_property_preview.restore(ctx.doc);
                         ops::load_animation_data(&mut self.state, data);
                         self.state.active_clip_ref = None;
                         self.state.is_dirty = true;

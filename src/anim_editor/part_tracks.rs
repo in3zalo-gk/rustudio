@@ -3,9 +3,9 @@
 //! Behavior is based on GoyDevv/Rustudio-Android v1.1.2r4's `PartKeyframe`
 //! and `eval_channel` implementation; the project is GPL-3.0.
 //!
-//! This is the evaluation slice of the r4 part-property feature. Wiring these
-//! tracks into editor state, timeline editing, undo, and clip persistence is
-//! intentionally left to follow-up work.
+//! These tracks are edited by the Animation Editor's part-track panel, stored
+//! in `AnimationData`, included in clip persistence, and applied through the
+//! editor's live-preview lifecycle.
 
 use std::collections::BTreeMap;
 
@@ -34,6 +34,50 @@ pub struct PartPropertyKeyframe {
 pub struct PartPropertyTrack {
     pub target: Ref,
     pub keyframes: Vec<PartPropertyKeyframe>,
+}
+
+/// Evaluates the track channels at `tick` and creates a fully sampled keyframe.
+/// This is used when adding a key between existing keys so authoring a new
+/// point does not introduce a value jump in the live preview.
+pub fn evaluate_track_keyframe(track: &PartPropertyTrack, tick: Tick) -> PartPropertyKeyframe {
+    let mut sampled = track
+        .keyframes
+        .iter()
+        .min_by_key(|key| (i64::from(key.tick) - i64::from(tick)).abs())
+        .cloned()
+        .unwrap_or(PartPropertyKeyframe {
+            tick,
+            size: None,
+            transparency: None,
+            color: None,
+            easing_style: EasingStyle::default(),
+            easing_direction: EasingDirection::default(),
+        });
+    sampled.tick = tick;
+    sampled.size = evaluate_channel(
+        &channel_keys(&track.keyframes, |key| key.size.filter(|value| valid_size(*value))),
+        tick,
+        lerp_vec3,
+    );
+    sampled.transparency = evaluate_channel(
+        &channel_keys(&track.keyframes, |key| key.transparency.filter(|value| value.is_finite())),
+        tick,
+        lerp_f32,
+    );
+    sampled.color = evaluate_channel(
+        &channel_keys(&track.keyframes, |key| {
+            key.color
+                .filter(|rgb| rgb.iter().all(|value| value.is_finite()))
+                .map(|rgb| Vec3::new(rgb[0], rgb[1], rgb[2]))
+        }),
+        tick,
+        lerp_vec3,
+    )
+    .map(|value| {
+        let value = value.clamp(Vec3::ZERO, Vec3::ONE);
+        [value.x, value.y, value.z]
+    });
+    sampled
 }
 
 impl PartPropertyTrack {
@@ -161,6 +205,197 @@ fn evaluate_channel<T: Copy>(
     Some(last.1)
 }
 
+/// Reversible live-preview session for part-property tracks.
+///
+/// Keep one instance for the lifetime of a preview. The first application
+/// snapshots the document's *stored* values (including absence), subsequent
+/// scrubs reuse that baseline, and properties no longer driven by the current
+/// tracks are restored immediately. Call [`restore`](Self::restore) when the
+/// preview ends, the clip changes, or the editor detaches.
+#[derive(Debug, Clone, Default)]
+pub struct PartPropertyPreview {
+    snapshots: Vec<PropertySnapshot>,
+}
+
+#[derive(Debug, Clone)]
+struct PropertySnapshot {
+    target: Ref,
+    property: &'static str,
+    stored_value: Option<Variant>,
+}
+
+/// Captured live values while the editor's owned preview properties are
+/// temporarily put back to their stored baseline for serialization.
+#[derive(Debug)]
+pub(crate) struct PartPropertyPreviewSuspension {
+    live_values: Vec<PropertySnapshot>,
+}
+
+impl PartPropertyPreview {
+    /// Temporarily puts preview-owned properties back to their stored values.
+    ///
+    /// The token captures the exact live values first (including values that
+    /// another plugin may have written), so callers can always resume the
+    /// visible document after serialization without ending the preview session.
+    /// These temporary swaps deliberately bypass Document change tracking:
+    /// serialization is synchronous and the DOM is restored before returning.
+    pub(crate) fn suspend_for_serialization(
+        &mut self,
+        doc: &mut Document,
+    ) -> PartPropertyPreviewSuspension {
+        let live_values = self
+            .snapshots
+            .iter()
+            .map(|snapshot| PropertySnapshot {
+                target: snapshot.target,
+                property: snapshot.property,
+                stored_value: doc
+                    .dom
+                    .get_by_ref(snapshot.target)
+                    .and_then(|instance| instance.properties.get(&ustr(snapshot.property)))
+                    .cloned(),
+            })
+            .collect();
+
+        for snapshot in &self.snapshots {
+            set_property_without_tracking(doc, snapshot, snapshot.stored_value.as_ref());
+        }
+
+        PartPropertyPreviewSuspension { live_values }
+    }
+
+    /// Restores the live values captured by [`Self::suspend_for_serialization`].
+    pub(crate) fn resume_after_serialization(
+        doc: &mut Document,
+        suspension: PartPropertyPreviewSuspension,
+    ) {
+        for live in &suspension.live_values {
+            set_property_without_tracking(doc, live, live.stored_value.as_ref());
+        }
+    }
+
+    /// Evaluates and applies all active part tracks at `tick`, restoring any
+    /// properties that stopped being driven since the previous application.
+    pub fn apply(&mut self, doc: &mut Document, tracks: &[PartPropertyTrack], tick: Tick) {
+        let active = active_properties(doc, tracks);
+
+        let mut retained = Vec::with_capacity(self.snapshots.len());
+        for snapshot in self.snapshots.drain(..) {
+            if active
+                .iter()
+                .any(|(target, property)| {
+                    *target == snapshot.target && *property == snapshot.property
+                })
+            {
+                retained.push(snapshot);
+            } else {
+                restore_property(doc, &snapshot);
+            }
+        }
+        self.snapshots = retained;
+
+        for (target, property) in active {
+            if self
+                .snapshots
+                .iter()
+                .any(|snapshot| snapshot.target == target && snapshot.property == property)
+            {
+                continue;
+            }
+            let Some(instance) = doc
+                .dom
+                .get_by_ref(target)
+                .filter(|instance| rustudio_core::doc::is_a(&instance.class, "BasePart"))
+            else {
+                continue;
+            };
+            self.snapshots.push(PropertySnapshot {
+                target,
+                property,
+                stored_value: instance.properties.get(&ustr(property)).cloned(),
+            });
+        }
+
+        for track in tracks {
+            track.apply(doc, tick);
+        }
+    }
+
+    /// Restores the original stored properties and ends the preview session.
+    pub fn restore(&mut self, doc: &mut Document) {
+        for snapshot in self.snapshots.drain(..) {
+            restore_property(doc, &snapshot);
+        }
+    }
+
+    /// Whether this preview currently owns any original-property snapshots.
+    pub fn is_active(&self) -> bool {
+        !self.snapshots.is_empty()
+    }
+}
+
+fn active_properties(doc: &Document, tracks: &[PartPropertyTrack]) -> Vec<(Ref, &'static str)> {
+    let mut active = Vec::new();
+    let mut add = |target, property| {
+        if !active.contains(&(target, property)) {
+            active.push((target, property));
+        }
+    };
+
+    for track in tracks {
+        // Match `PartPropertyTrack::apply`: stale refs and non-parts must not
+        // acquire a preview snapshot that can outlive the actual target.
+        if !doc
+            .dom
+            .get_by_ref(track.target)
+            .is_some_and(|instance| rustudio_core::doc::is_a(&instance.class, "BasePart"))
+        {
+            continue;
+        }
+        if track.keyframes.iter().any(|key| key.size.is_some_and(valid_size)) {
+            add(track.target, "Size");
+        }
+        if track.keyframes.iter().any(|key| key.transparency.is_some_and(f32::is_finite)) {
+            add(track.target, "Transparency");
+        }
+        if track.keyframes.iter().any(|key| {
+            key.color
+                .is_some_and(|rgb| rgb.iter().all(|value| value.is_finite()))
+        }) {
+            // Color updates BrickColor as a paired property in Document.
+            add(track.target, "Color");
+            add(track.target, "BrickColor");
+        }
+    }
+    active
+}
+
+fn set_property_without_tracking(
+    doc: &mut Document,
+    snapshot: &PropertySnapshot,
+    value: Option<&Variant>,
+) -> bool {
+    let name = ustr(snapshot.property);
+    let Some(instance) = doc.dom.get_by_ref_mut(snapshot.target) else {
+        return false;
+    };
+    if instance.properties.get(&name) == value {
+        return false;
+    }
+    if let Some(value) = value {
+        instance.properties.insert(name, value.clone());
+    } else {
+        instance.properties.remove(&name);
+    }
+    true
+}
+
+fn restore_property(doc: &mut Document, snapshot: &PropertySnapshot) {
+    if set_property_without_tracking(doc, snapshot, snapshot.stored_value.as_ref()) {
+        doc.mark_prop(snapshot.target, ustr(snapshot.property));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,6 +415,176 @@ mod tests {
                 ),
         );
         (Document::from_play_dom(dom, "part_track_test".to_string()), part)
+    }
+
+    #[test]
+    fn inserted_key_samples_interpolated_values_without_a_preview_jump() {
+        let (_, target) = test_document();
+        let track = PartPropertyTrack {
+            target,
+            keyframes: vec![
+                PartPropertyKeyframe {
+                    tick: 0,
+                    size: Some(Vec3::splat(1.0)),
+                    transparency: Some(0.2),
+                    color: Some([0.0, 0.2, 0.4]),
+                    easing_style: EasingStyle::Linear,
+                    easing_direction: EasingDirection::In,
+                },
+                PartPropertyKeyframe {
+                    tick: 100,
+                    size: Some(Vec3::splat(3.0)),
+                    transparency: Some(0.8),
+                    color: Some([1.0, 0.4, 0.8]),
+                    easing_style: EasingStyle::Linear,
+                    easing_direction: EasingDirection::In,
+                },
+            ],
+        };
+
+        let key = evaluate_track_keyframe(&track, 50);
+
+        assert_eq!(key.tick, 50);
+        assert_eq!(key.size, Some(Vec3::splat(2.0)));
+        assert!((key.transparency.unwrap() - 0.5).abs() < 1e-6);
+        let color = key.color.unwrap();
+        assert!((color[0] - 0.5).abs() < 1e-6);
+        assert!((color[1] - 0.3).abs() < 1e-6);
+        assert!((color[2] - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn preview_scrubs_from_a_stable_baseline_and_restores_original_values() {
+        let (mut doc, target) = test_document();
+        let track = PartPropertyTrack {
+            target,
+            keyframes: vec![
+                PartPropertyKeyframe {
+                    tick: 0,
+                    size: Some(Vec3::splat(1.0)),
+                    transparency: Some(0.0),
+                    color: Some([0.0, 0.0, 0.0]),
+                    easing_style: EasingStyle::Linear,
+                    easing_direction: EasingDirection::In,
+                },
+                PartPropertyKeyframe {
+                    tick: 100,
+                    size: Some(Vec3::splat(3.0)),
+                    transparency: Some(1.0),
+                    color: Some([1.0, 1.0, 1.0]),
+                    easing_style: EasingStyle::Linear,
+                    easing_direction: EasingDirection::In,
+                },
+            ],
+        };
+        let original_color = doc.dom.get_by_ref(target).unwrap().properties.get(&ustr("Color")).cloned();
+        let mut preview = PartPropertyPreview::default();
+
+        preview.apply(&mut doc, std::slice::from_ref(&track), 50);
+        preview.apply(&mut doc, std::slice::from_ref(&track), 100);
+        assert!(matches!(doc.prop(target, "Size"), Some(Variant::Vector3(v)) if v == Vec3::splat(3.0)));
+        assert!(preview.is_active());
+
+        preview.restore(&mut doc);
+        assert!(!preview.is_active());
+        assert!(matches!(doc.prop(target, "Size"), Some(Variant::Vector3(v)) if v == Vec3::splat(1.0)));
+        assert!(matches!(doc.prop(target, "Transparency"), Some(Variant::Float32(v)) if v == 0.0));
+        assert_eq!(doc.dom.get_by_ref(target).unwrap().properties.get(&ustr("Color")).cloned(), original_color);
+        assert!(!doc.dom.get_by_ref(target).unwrap().properties.contains_key(&ustr("BrickColor")));
+    }
+
+    #[test]
+    fn serialization_suspension_uses_baseline_and_restores_exact_live_values() {
+        let (mut doc, target) = test_document();
+        let part = doc.dom.get_by_ref_mut(target).unwrap();
+        part.properties.remove(&ustr("Transparency"));
+        let track = PartPropertyTrack {
+            target,
+            keyframes: vec![PartPropertyKeyframe {
+                tick: 0,
+                size: Some(Vec3::splat(2.0)),
+                transparency: Some(0.5),
+                color: None,
+                easing_style: EasingStyle::Linear,
+                easing_direction: EasingDirection::In,
+            }],
+        };
+        let mut preview = PartPropertyPreview::default();
+        preview.apply(&mut doc, std::slice::from_ref(&track), 0);
+        assert!(preview.is_active());
+
+        // Simulate another plugin changing a preview-owned property between
+        // editor ticks. Serialization must see the stored baseline, and the
+        // exact pre-serialization live value must be put back afterwards.
+        doc.dom.get_by_ref_mut(target).unwrap().properties.insert(
+            ustr("Size"),
+            Variant::Vector3(Vec3::splat(4.0)),
+        );
+        let unrelated = Variant::Bool(true);
+        doc.dom.get_by_ref_mut(target).unwrap().properties.insert(
+            ustr("Anchored"),
+            unrelated.clone(),
+        );
+        let suspension = preview.suspend_for_serialization(&mut doc);
+        // Result errors still return normally through the caller; resumption
+        // is therefore unconditional for both successful and failed encoders.
+        let simulated_encode: Result<(), &str> = (|| {
+            assert!(matches!(doc.prop(target, "Size"), Some(Variant::Vector3(v)) if v == Vec3::splat(1.0)));
+            assert!(doc.prop(target, "Transparency").is_none());
+            assert_eq!(doc.prop(target, "Anchored"), Some(&unrelated));
+            Err("encode failed")
+        })();
+        PartPropertyPreview::resume_after_serialization(&mut doc, suspension);
+        assert_eq!(simulated_encode, Err("encode failed"));
+        assert!(matches!(doc.prop(target, "Size"), Some(Variant::Vector3(v)) if v == Vec3::splat(4.0)));
+        assert!(matches!(doc.prop(target, "Transparency"), Some(Variant::Float32(v)) if v == 0.5));
+        assert_eq!(doc.prop(target, "Anchored"), Some(&unrelated));
+        assert!(preview.is_active(), "suspension must not end the preview session");
+    }
+
+    #[test]
+    fn preview_restores_absent_properties_and_channels_removed_mid_session() {
+        let (mut doc, target) = test_document();
+        let part = doc.dom.get_by_ref_mut(target).unwrap();
+        part.properties.remove(&ustr("Size"));
+        part.properties.remove(&ustr("Transparency"));
+        part.properties.remove(&ustr("Color"));
+        let original = PartPropertyTrack {
+            target,
+            keyframes: vec![PartPropertyKeyframe {
+                tick: 0,
+                size: Some(Vec3::splat(2.0)),
+                transparency: Some(0.4),
+                color: None,
+                easing_style: EasingStyle::Linear,
+                easing_direction: EasingDirection::In,
+            }],
+        };
+        let mut preview = PartPropertyPreview::default();
+        preview.apply(&mut doc, std::slice::from_ref(&original), 0);
+        assert!(doc.dom.get_by_ref(target).unwrap().properties.contains_key(&ustr("Size")));
+
+        let transparency_only = PartPropertyTrack {
+            target,
+            keyframes: vec![PartPropertyKeyframe {
+                tick: 0,
+                size: None,
+                transparency: Some(0.8),
+                color: None,
+                easing_style: EasingStyle::Linear,
+                easing_direction: EasingDirection::In,
+            }],
+        };
+        preview.apply(&mut doc, std::slice::from_ref(&transparency_only), 0);
+        assert!(!doc.dom.get_by_ref(target).unwrap().properties.contains_key(&ustr("Size")));
+        assert!(matches!(doc.prop(target, "Transparency"), Some(Variant::Float32(v)) if v == 0.8));
+
+        preview.apply(&mut doc, &[], 0);
+        let properties = &doc.dom.get_by_ref(target).unwrap().properties;
+        assert!(!properties.contains_key(&ustr("Size")));
+        assert!(!properties.contains_key(&ustr("Transparency")));
+        assert!(!properties.contains_key(&ustr("BrickColor")));
+        assert!(!preview.is_active());
     }
 
     #[test]
@@ -385,5 +790,34 @@ mod tests {
         assert!(matches!(doc.prop(target, "Size"), Some(Variant::Vector3(v)) if v.x == 2.0 && v.y == 2.0 && v.z == 2.0));
         assert!(matches!(doc.prop(target, "Transparency"), Some(Variant::Float32(v)) if v == 0.25));
         assert!(matches!(doc.prop(target, "Color"), Some(Variant::Color3(c)) if (c.r - 0.1).abs() < 1e-6 && (c.g - 0.2).abs() < 1e-6 && (c.b - 0.3).abs() < 1e-6));
+
+        let mut preview = PartPropertyPreview::default();
+        preview.apply(&mut doc, &[track], 0);
+        assert!(!preview.is_active(), "non-parts must not acquire preview snapshots");
+    }
+
+    #[test]
+    fn preview_restoration_is_not_an_undoable_document_edit() {
+        let (mut doc, target) = test_document();
+        let undo_len = doc.undo_len();
+        let track = PartPropertyTrack {
+            target,
+            keyframes: vec![PartPropertyKeyframe {
+                tick: 0,
+                size: Some(Vec3::splat(4.0)),
+                transparency: None,
+                color: None,
+                easing_style: EasingStyle::Linear,
+                easing_direction: EasingDirection::In,
+            }],
+        };
+        let mut preview = PartPropertyPreview::default();
+
+        preview.apply(&mut doc, std::slice::from_ref(&track), 0);
+        assert!(matches!(doc.prop(target, "Size"), Some(Variant::Vector3(v)) if v == Vec3::splat(4.0)));
+        preview.restore(&mut doc);
+
+        assert!(matches!(doc.prop(target, "Size"), Some(Variant::Vector3(v)) if v == Vec3::splat(1.0)));
+        assert_eq!(doc.undo_len(), undo_len, "preview and restore must not add undo steps");
     }
 }

@@ -1105,6 +1105,14 @@ pub struct EditorState {
     pub unused_facs: Vec<String>,
     pub selected_tracks: Vec<TrackPath>,
     pub selected_track_instances: Vec<Ref>,
+    /// BasePart property track currently selected in the dedicated editor.
+    pub selected_part_track: Option<Ref>,
+    /// Selected property keyframe as (BasePart ref, tick).
+    pub selected_part_keyframe: Option<(Ref, Tick)>,
+    /// Visibility of the BasePart property-tracks window.
+    pub part_tracks_window_open: bool,
+    /// Coalesces slider/drag edits into a single undo waypoint.
+    pub part_tracks_undo_open: bool,
     pub last_selected_path: Option<TrackPath>,
     pub selected_keyframes: SelectedKeyframes,
     pub selected_events: SelectedEvents,
@@ -1174,6 +1182,10 @@ impl Default for EditorState {
             unused_facs: Vec::new(),
             selected_tracks: Vec::new(),
             selected_track_instances: Vec::new(),
+            selected_part_track: None,
+            selected_part_keyframe: None,
+            part_tracks_window_open: true,
+            part_tracks_undo_open: false,
             last_selected_path: None,
             selected_keyframes: SelectedKeyframes::new(),
             selected_events: SelectedEvents::new(),

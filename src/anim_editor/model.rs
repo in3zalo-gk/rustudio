@@ -1546,13 +1546,16 @@ impl AnimationData {
             .unwrap_or(false)
     }
 
-    /// Sorted union of all keyframe ticks across all instances and tracks.
+    /// Sorted union of all keyframe ticks across all animation and part-property tracks.
     pub fn get_summary_ticks(&self) -> Vec<Tick> {
         let mut ticks = BTreeSet::new();
         for inst in self.instances.values() {
             for track in inst.tracks.values() {
                 track.collect_ticks(&mut ticks);
             }
+        }
+        for track in &self.part_tracks {
+            ticks.extend(track.keyframes.iter().map(|keyframe| keyframe.tick));
         }
         ticks.into_iter().collect()
     }

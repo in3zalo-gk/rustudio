@@ -670,9 +670,6 @@ fn saved_part_tracks(doc: &Document, tracks: &[crate::anim_editor::part_tracks::
 /// Validate extension metadata before any save can replace an existing clip.
 pub fn validate_part_track_save(doc: &Document, data: &AnimationData) -> Result<(), String> {
     if data.part_tracks.is_empty() { return Ok(()); }
-    if data.is_channel_animation() {
-        return Err("CurveAnimation part-property-track persistence is not implemented; refusing to save and lose those tracks".into());
-    }
     if data.part_tracks.len() > MAX_PART_TRACKS { return Err("Part-track extension exceeds the safe track limit".into()); }
     let mut total_keys = 0usize;
     let mut targets = BTreeSet::new();
@@ -694,7 +691,7 @@ pub fn validate_part_track_save(doc: &Document, data: &AnimationData) -> Result<
 }
 
 fn load_part_tracks(doc: &Document, seq_ref: Ref) -> Result<Vec<crate::anim_editor::part_tracks::PartPropertyTrack>, String> {
-    let seq = doc.dom.get_by_ref(seq_ref).ok_or_else(|| "KeyframeSequence reference not found".to_string())?;
+    let seq = doc.dom.get_by_ref(seq_ref).ok_or_else(|| "Animation reference not found".to_string())?;
     let mut payload = None;
     for child_ref in seq.children() {
         let Some(child) = doc.dom.get_by_ref(*child_ref) else { continue };
@@ -1373,6 +1370,7 @@ pub fn from_curve_animation(
         }
     }
 
+    data.part_tracks = load_part_tracks(doc, curve_ref)?;
     data.set_end_tick();
     Ok(data)
 }
@@ -1555,9 +1553,7 @@ pub fn to_curve_animation(
     data: &AnimationData,
     rig: Option<&RigCache>,
 ) -> Result<Ref, String> {
-    if !data.part_tracks.is_empty() {
-        return Err("CurveAnimation part-property-track persistence is not implemented; refusing to discard tracks".into());
-    }
+    validate_part_track_save(doc, data)?;
     let mut anim = InstanceBuilder::new("CurveAnimation")
         .with_name(data.metadata.name.clone())
         .with_property("Loop", Variant::Bool(data.metadata.looping))
@@ -1666,6 +1662,16 @@ pub fn to_curve_animation(
                     "ValuesAndTimes",
                     Variant::BinaryString(BinaryString::from(bytes)),
                 ),
+        );
+    }
+
+    if !data.part_tracks.is_empty() {
+        let payload = serde_json::to_string(&saved_part_tracks(doc, &data.part_tracks)?)
+            .map_err(|error| format!("Failed to encode part-track metadata: {error}"))?;
+        anim = anim.with_child(
+            InstanceBuilder::new("StringValue")
+                .with_name(PART_TRACKS_EXTENSION_NAME)
+                .with_property("Value", Variant::String(payload)),
         );
     }
 
@@ -2033,7 +2039,7 @@ mod tests {
     }
 
     #[test]
-    fn part_track_save_rejects_nonunique_path_and_curve_animation() {
+    fn part_track_save_rejects_nonunique_path() {
         use crate::anim_editor::part_tracks::PartPropertyTrack;
 
         let (mut doc, parent, _first, target) = make_part_track_test_doc();
@@ -2043,12 +2049,69 @@ mod tests {
         animation.part_tracks.push(PartPropertyTrack { target, keyframes: Vec::new() });
         let children_before = doc.dom.get_by_ref(parent).unwrap().children().len();
         assert!(to_keyframe_sequence(&mut doc, parent, &animation, None).is_err());
-        assert_eq!(doc.dom.get_by_ref(parent).unwrap().children().len(), children_before);
-
         animation.metadata.is_channel_animation = true;
-        assert!(validate_part_track_save(&doc, &animation).is_err());
         assert!(to_curve_animation(&mut doc, parent, &animation, None).is_err());
         assert_eq!(doc.dom.get_by_ref(parent).unwrap().children().len(), children_before);
+    }
+
+    #[test]
+    fn curve_animation_part_tracks_roundtrip_through_project_serialization() {
+        use crate::anim_editor::part_tracks::{PartPropertyKeyframe, PartPropertyTrack};
+
+        let (mut source, _source_parent, _first, target) = make_part_track_test_doc();
+        let model = source.dom.get_by_ref(target).unwrap().parent();
+        let mut animation = AnimationData::new("Curve part properties");
+        animation.metadata.is_channel_animation = true;
+        animation.part_tracks.push(PartPropertyTrack {
+            target,
+            keyframes: vec![PartPropertyKeyframe {
+                tick: 2468,
+                size: Some(Vec3::new(1.25, 2.0, 2.75)),
+                transparency: Some(f32::from_bits(0x8000_0000)),
+                color: Some([0.1, 0.25, 1.0]),
+                easing_style: EasingStyle::CubicV2,
+                easing_direction: EasingDirection::Out,
+            }],
+        });
+
+        let curve = to_curve_animation(&mut source, model, &animation, None).unwrap();
+        let loaded_in_place = from_curve_animation(&source, curve, 30).unwrap();
+        assert_eq!(loaded_in_place.part_tracks[0].target, target);
+        assert_eq!(loaded_in_place.metadata.end_tick, 2468);
+
+        // Copying a project subtree exercises the persisted DOM representation,
+        // then verifies rebinding when the instance refs have been regenerated.
+        let bytes = source.copy(&[model]).expect("project subtree should serialize");
+        let mut reloaded_doc = Document::new_place();
+        let reloaded_parent = reloaded_doc.workspace().unwrap();
+        let copied = reloaded_doc.paste(&bytes, reloaded_parent, "Reload part tracks");
+        let copied_model = *copied.first().expect("model should reload");
+        let children = reloaded_doc.dom.get_by_ref(copied_model).unwrap().children().to_vec();
+        let reloaded_target = children
+            .iter()
+            .copied()
+            .find(|r| reloaded_doc.dom.get_by_ref(*r).is_some_and(|i| i.name == "Target"))
+            .expect("target part should reload");
+        let reloaded_curve = children
+            .iter()
+            .copied()
+            .find(|r| reloaded_doc.dom.get_by_ref(*r).is_some_and(|i| i.class.as_str() == "CurveAnimation"))
+            .expect("CurveAnimation should reload");
+
+        let loaded = from_curve_animation(&reloaded_doc, reloaded_curve, 30).unwrap();
+        assert_eq!(loaded.part_tracks.len(), 1);
+        assert_eq!(loaded.part_tracks[0].target, reloaded_target);
+        assert_eq!(loaded.part_tracks[0].keyframes.len(), 1);
+        let actual = &loaded.part_tracks[0].keyframes[0];
+        let expected = &animation.part_tracks[0].keyframes[0];
+        assert_eq!(actual.tick, expected.tick);
+        assert_eq!(actual.size.unwrap().to_array().map(f32::to_bits), expected.size.unwrap().to_array().map(f32::to_bits));
+        assert_eq!(actual.transparency.unwrap().to_bits(), expected.transparency.unwrap().to_bits());
+        assert_eq!(actual.color.unwrap().map(f32::to_bits), expected.color.unwrap().map(f32::to_bits));
+        assert_eq!(actual.easing_style, expected.easing_style);
+        assert_eq!(actual.easing_direction, expected.easing_direction);
+        assert_eq!(loaded.metadata.end_tick, 2468);
+        assert!(loaded.metadata.is_channel_animation);
     }
 
     #[test]

@@ -29,6 +29,7 @@ pub mod ui_facs;
 pub mod ui_ik;
 pub mod ui_main;
 pub mod ui_menus;
+pub mod ui_part_tracks;
 pub mod ui_timeline;
 pub mod ui_tracklist;
 pub mod viewport_dragger;
