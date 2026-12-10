@@ -1,5 +1,4 @@
 name: RuANIMATOR candidate validation
-
 on:
   push:
     branches:
@@ -8,18 +7,14 @@ on:
       - .github/workflows/ruanimator-validation.yml
       - rustudio-candidate-b6cf0839696caa95a9d93e58602aff63d106a4fc.patch
   workflow_dispatch:
-
 permissions:
   contents: read
-
 concurrency:
   group: ruanimator-validation-${{ github.ref }}
   cancel-in-progress: true
-
 env:
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_INCREMENTAL: 0
-
 jobs:
   test-candidate:
     name: Apply pinned patch and run targeted tests
@@ -30,7 +25,6 @@ jobs:
         uses: actions/checkout@v5
         with:
           persist-credentials: false
-
       - name: Check out pinned upstream base
         uses: actions/checkout@v5
         with:
@@ -39,7 +33,6 @@ jobs:
           path: candidate
           fetch-depth: 1
           persist-credentials: false
-
       - name: Verify base, patch hash, and apply patch
         shell: bash
         run: |
@@ -54,22 +47,17 @@ jobs:
           echo "Validated base: $(git -C candidate rev-parse HEAD)"
           echo "Validated patch SHA-256: $PATCH_SHA"
           echo "Applied candidate tree; no APK build steps are defined."
-
       - name: Install Linux test dependencies
         run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libudev-dev
-
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: candidate -> target
-
       - name: Test animation editor
         working-directory: candidate
-        run: cargo test --locked -p rustudio --lib anim_editor::
-
+        run: 'cargo test --locked -p rustudio --lib anim_editor::'
       - name: Test dock plugin registration
         working-directory: candidate
-        run: cargo test --locked -p rustudio --lib plugin_host::tests::all_rust_builtin_suite_plugins_register_toggle_and_coordinate_with_choices
+        run: 'cargo test --locked -p rustudio --lib plugin_host::tests::all_rust_builtin_suite_plugins_register_toggle_and_coordinate_with_choices'
