@@ -1,0 +1,1709 @@
+diff --git a/docs/ruanimator-r4-port-audit.md b/docs/ruanimator-r4-port-audit.md
+new file mode 100644
+index 0000000..53e03b3
+--- /dev/null
++++ b/docs/ruanimator-r4-port-audit.md
+@@ -0,0 +1,41 @@
++# ruAnimator v1.1.2r4 → Rustudio upstream: porte mínimo
++
++## Resultado atual
++
++A branch local isolada `sync/upstream-3a245105` parte do upstream `3a2451053f0f9ad53fabc99cb82fa96d197a3f7f`, que já contém as duas alterações posteriores ao fork base `ea8eb6c2f549614092ef33480692a858dc9a078d` (`dee8f15` e `3a24510`). O painel e a extensão parcial do ruAnimator foram reaplicados nessa base sem conflito textual. A branch `main` publicada do fork permanece em `ea8eb6c2f549614092ef33480692a858dc9a078d`; esta candidata não foi enviada ao fork e nenhum APK foi produzido.
++
++O port continua **parcial**. O widget dedicado aparece na dock inferior, separado do Animation Editor upstream, mas ainda é um painel informativo, sem controles de edição. O núcleo de avaliação de propriedades está presente, porém não equivale a uma integração funcional completa do ruAnimator r4.
++
++## Fontes verificadas
++
++- Upstream: `rustudio-org/rustudio`, `main`, `3a2451053f0f9ad53fabc99cb82fa96d197a3f7f`.
++- Alterações upstream desde `ea8eb6c2f549614092ef33480692a858dc9a078d`:
++  - `dee8f15`: release 0.10.4, com atualizações de editor, renderização, Luau e outras áreas upstream.
++  - `3a24510`: correção de teste para registrar `KeyframeSequence` local antes da leitura de `RequestQueueSize`.
++- Android: `GoyDevv/Rustudio-Android`, `v1.1.2r4`, commit `664f91174efbf2dfcb475ca4051718faa1a9a05c`, `src/anim_editor.rs`.
++- O upstream já possui o editor modular `src/anim_editor/`; o port não copia nem substitui essa arquitetura pelo arquivo monolítico Android.
++
++## Escopo do port preservado
++
++- `src/anim_editor/part_tracks.rs` define keyframes e trilhas de propriedades de peças e avalia tamanho, transparência e cor, com easing e validação de valores.
++- `src/anim_editor/serialization.rs` contém extensão de metadados para `KeyframeSequence`, com validações para evitar salvar dados ambíguos ou descartá-los silenciosamente; trilhas em `CurveAnimation` continuam sem suporte.
++- `src/anim_editor/ruanimator_host.rs` registra um widget separado na dock inferior (`ru_animator`), aberto por padrão. O widget informa explicitamente o que falta; não implementa a edição das trilhas.
++- O código inclui testes unitários para avaliação, validação/serialização e registro do painel, mas eles ainda precisam ser executados num ambiente Rust completo.
++- Os arquivos de licença do upstream não foram modificados. O módulo de trilhas mantém atribuição à implementação Android v1.1.2r4 e sua referência GPL-3.0.
++
++## Incompleto / não portado
++
++A edição pela interface, timeline das trilhas, histórico undo/redo, ciclo de playback e ligação da extensão de serialização ao fluxo completo do editor ainda não foram demonstrados como integrados. Trilhas de câmera/VFX e ferramentas laterais do Android não foram portadas. MCP segue fora do escopo.
++
++Portanto, a presença do widget e do avaliador não deve ser descrita como paridade r4 nem como editor ruAnimator funcional. O estado comprovado é uma base upstream atualizada em branch local isolada, com uma extensão parcial do port.
++
++## Verificações e bloqueios
++
++- Base isolada: `sync/upstream-3a245105` em `3a2451053f0f9ad53fabc99cb82fa96d197a3f7f`; os dois commits upstream informados estão incluídos.
++- A reaplicação do port não relatou conflito de merge; a única auto-mesclagem foi em `src/panels.rs`.
++- A validação de código Rust ainda está bloqueada: o checkout é esparso, `cargo`/`rustc` não estão disponíveis no ambiente e o espaço livre é inferior a 1 GB. Não foram executados `cargo test`, build, CI desta branch ou teste em dispositivo.
++- Não atualizar `main`, não publicar esta branch e não gerar APK antes de executar os testes e revisar a integração completa.
++
++## Próximo passo técnico
++
++Completar a ligação das trilhas ao estado do editor, timeline, undo/redo, playback e ciclo de persistência; depois executar os testes e build pertinentes numa cópia completa com toolchain disponível. Até então, manter a branch como candidata local não validada.
+diff --git a/src/anim_editor/host.rs b/src/anim_editor/host.rs
+index b362fa9..8b86979 100644
+--- a/src/anim_editor/host.rs
++++ b/src/anim_editor/host.rs
+@@ -379,6 +379,34 @@ pub(crate) fn animation_fingerprint(data: &AnimationData) -> u64 {
+         tick.hash(&mut h);
+         name.hash(&mut h);
+     }
++    data.part_tracks.len().hash(&mut h);
++    for track in &data.part_tracks {
++        track.target.hash(&mut h);
++        track.keyframes.len().hash(&mut h);
++        for key in &track.keyframes {
++            key.tick.hash(&mut h);
++            if let Some(size) = key.size {
++                1u8.hash(&mut h);
++                for value in size.to_array() {
++                    hash_f32(&mut h, value);
++                }
++            } else {
++                0u8.hash(&mut h);
++            }
++            key.transparency.is_some().hash(&mut h);
++            if let Some(value) = key.transparency {
++                hash_f32(&mut h, value);
++            }
++            key.color.is_some().hash(&mut h);
++            if let Some(color) = key.color {
++                for value in color {
++                    hash_f32(&mut h, value);
++                }
++            }
++            std::mem::discriminant(&key.easing_style).hash(&mut h);
++            std::mem::discriminant(&key.easing_direction).hash(&mut h);
++        }
++    }
+     h.finish()
+ }
+ 
+@@ -523,8 +551,8 @@ impl AnimationEditorPlugin {
+         if self.state.rig_cache.root_ref == Some(model) && self.state.active {
+             return;
+         }
+-        if self.state.rig_cache.root_ref.is_some() {
+-            self.release(doc);
++        if self.state.rig_cache.root_ref.is_some() && !self.release(doc) {
++            return;
+         }
+ 
+         let issues = rig::validate_rig(doc, model);
+@@ -688,10 +716,15 @@ impl AnimationEditorPlugin {
+     }
+ 
+     /// Detaches the Animation Editor from the active rig: autosaves
+-    /// `"Automatic Save"` when dirty, restores rest poses, and clears active state.
+-    pub fn release(&mut self, doc: &mut Document) {
+-        if self.state.is_dirty {
+-            let _ = self.write_autosave(doc, now_secs());
++    /// "Automatic Save" when dirty, restores rest poses, and clears active state.
++    /// Returns false and preserves the current editor state if autosaving fails.
++    pub fn release(&mut self, doc: &mut Document) -> bool {
++        if self.state.is_dirty && !self.write_autosave(doc, now_secs()) {
++            self.state.toast.show_notice(
++                "Autosave failed; unsaved animation kept in the editor",
++                TOAST_STAMP_SENTINEL,
++            );
++            return false;
+         }
+         if self.state.rig_cache.root_ref.is_some() {
+             rig::reset_rig_pose(doc, &self.state.rig_cache);
+@@ -711,6 +744,7 @@ impl AnimationEditorPlugin {
+         self.reset_autosave_tracking();
+         self.last_clip_list_tree_rev = None;
+         history::clear_history(&mut self.state);
++        true
+     }
+ 
+     /// Attaches or switches to a rig whenever the place selection changes
+@@ -780,16 +814,14 @@ impl AnimationEditorPlugin {
+ 
+     /// Steps the attached rig in the `Document` to the current `playhead`.
+     pub fn step_rig(&mut self, doc: &mut Document) {
+-        if self.state.rig_cache.root_ref.is_none() {
+-            return;
+-        }
+         if let Some(data) = self.state.animation_data.as_ref() {
+-            rig::step_rig_animation(
+-                doc,
+-                &self.state.rig_cache,
+-                data,
+-                self.state.playback.playhead,
+-            );
++            let tick = self.state.playback.playhead;
++            if self.state.rig_cache.root_ref.is_some() {
++                rig::step_rig_animation(doc, &self.state.rig_cache, data, tick);
++            }
++            // Part-property preview remains disabled until all lifecycle paths
++            // safely restore the original document properties. Track persistence
++            // and editing are not implemented yet.
+         }
+     }
+ 
+@@ -1177,6 +1209,10 @@ impl NativePlugin for AnimationEditorPlugin {
+         META
+     }
+ 
++    fn widget_open_by_default(&self) -> bool {
++        true
++    }
++
+     fn as_any(&self) -> &dyn Any {
+         self
+     }
+@@ -1187,27 +1223,29 @@ impl NativePlugin for AnimationEditorPlugin {
+ 
+     fn on_unload(&mut self, ctx: &mut NativeHostCtx<'_>) {
+         if self.state.active || self.state.rig_cache.root_ref.is_some() {
+-            self.release(ctx.doc);
++            let _ = self.release(ctx.doc);
+         }
+     }
+ 
+     fn on_place_changed(&mut self, ctx: &mut NativeHostCtx<'_>) {
+-        if self.state.active || self.state.rig_cache.root_ref.is_some() {
+-            self.release(ctx.doc);
++        if (self.state.active || self.state.rig_cache.root_ref.is_some()) && !self.release(ctx.doc) {
++            return;
+         }
+         self.state.last_synced_selection.clear();
+     }
+ 
+     fn on_widget_close(&mut self, ctx: &mut NativeHostCtx<'_>) {
+-        if self.state.active {
+-            self.release(ctx.doc);
++        if self.state.active && !self.release(ctx.doc) {
++            return;
+         }
+         self.state.last_synced_selection.clear();
+     }
+ 
+     fn tick(&mut self, ctx: &mut NativeHostCtx<'_>, widget_open: bool) {
+         self.poll_publish_msgs(ctx);
+-        if self.state.active && !widget_open {
++        // on_widget_close attempts one autosave. If it fails, retain the live
++        // editor state without retrying every tick or clearing the dirty clip.
++        if self.state.active && !widget_open && !self.state.is_dirty {
+             self.release(ctx.doc);
+         }
+         self.sync_selection(ctx, widget_open);
+diff --git a/src/anim_editor/mod.rs b/src/anim_editor/mod.rs
+index 5b25436..b9581e9 100644
+--- a/src/anim_editor/mod.rs
++++ b/src/anim_editor/mod.rs
+@@ -10,6 +10,8 @@ pub mod host;
+ pub mod ik;
+ pub mod model;
+ pub mod ops;
++pub mod part_tracks;
++pub mod ruanimator_host;
+ pub mod playback;
+ pub mod publish;
+ pub mod reduction;
+diff --git a/src/anim_editor/model.rs b/src/anim_editor/model.rs
+index 8bc48ef..452782d 100644
+--- a/src/anim_editor/model.rs
++++ b/src/anim_editor/model.rs
+@@ -1222,6 +1222,10 @@ pub struct AnimationData {
+     pub metadata: Metadata,
+     pub events: Events,
+     pub instances: BTreeMap<String, InstanceData>,
++    /// Direct BasePart property channels. `serialization` stores both the
++    /// document-local ref and a structural locator in its KeyframeSequence
++    /// extension so saved clips can rebind targets after a document reload.
++    pub part_tracks: Vec<crate::anim_editor::part_tracks::PartPropertyTrack>,
+ }
+ 
+ impl AnimationData {
+@@ -1246,6 +1250,7 @@ impl AnimationData {
+             metadata,
+             events: Events::default(),
+             instances,
++            part_tracks: Vec::new(),
+         }
+     }
+ 
+@@ -1484,6 +1489,11 @@ impl AnimationData {
+         if let Some(&last_ev) = self.events.keyframes.last() {
+             max_end = max_end.max(last_ev);
+         }
++        for track in &self.part_tracks {
++            if let Some(tick) = track.keyframes.iter().map(|key| key.tick).max() {
++                max_end = max_end.max(tick);
++            }
++        }
+         self.metadata.end_tick = max_end;
+     }
+ 
+diff --git a/src/anim_editor/part_tracks.rs b/src/anim_editor/part_tracks.rs
+new file mode 100644
+index 0000000..47f9225
+--- /dev/null
++++ b/src/anim_editor/part_tracks.rs
+@@ -0,0 +1,399 @@
++//! RuAnimator r4 part-property track evaluation, adapted to the upstream
++//! editor's tick clock and easing types. Evaluation returns render-only
++//! overrides; it deliberately never writes transient values into `Document`.
++//! Behavior is based on GoyDevv/Rustudio-Android v1.1.2r4's `PartKeyframe`
++//! and `eval_channel` implementation; the project is GPL-3.0.
++//!
++//! This is the evaluation slice of the r4 part-property feature. UI/render
++//! integration remains separate so document editing and saving cannot observe
++//! playback values.
++
++use std::collections::BTreeMap;
++
++use glam::Vec3;
++use rbx_dom_weak::types::Ref;
++use rustudio_core::doc::Document;
++
++use crate::anim_editor::curves::easing_alpha;
++use crate::anim_editor::model::{EasingDirection, EasingStyle, Tick};
++
++/// Render-only property overrides evaluated for one target at a playhead.
++///
++/// These values are intentionally detached from `Document`: callers may use
++/// them to draw a preview, but they cannot become document/save state by
++/// accident. `None` means that channel has no valid keys in this track.
++#[derive(Debug, Clone, PartialEq)]
++pub struct PartPropertySample {
++    pub target: Ref,
++    pub size: Option<Vec3>,
++    pub transparency: Option<f32>,
++    pub color: Option<[f32; 3]>,
++}
++
++/// A keyframe for a part's size, transparency, and/or color.
++#[derive(Debug, Clone, PartialEq)]
++pub struct PartPropertyKeyframe {
++    pub tick: Tick,
++    pub size: Option<Vec3>,
++    pub transparency: Option<f32>,
++    /// Linear RGB components in the `[0, 1]` range.
++    pub color: Option<[f32; 3]>,
++    pub easing_style: EasingStyle,
++    pub easing_direction: EasingDirection,
++}
++
++/// Property animation for one external `BasePart` in the document.
++#[derive(Debug, Clone, PartialEq)]
++pub struct PartPropertyTrack {
++    pub target: Ref,
++    pub keyframes: Vec<PartPropertyKeyframe>,
++}
++
++impl PartPropertyTrack {
++    /// Evaluates this track at `tick` for a `BasePart` in `doc`.
++    ///
++    /// The document is borrowed immutably and is never changed. The returned
++    /// sample is suitable for a render-only preview overlay.
++    pub fn sample(&self, doc: &Document, tick: Tick) -> Option<PartPropertySample> {
++        let is_base_part = doc
++            .dom
++            .get_by_ref(self.target)
++            .is_some_and(|instance| rustudio_core::doc::is_a(&instance.class, "BasePart"));
++        if !is_base_part {
++            return None;
++        }
++
++        let size_keys = channel_keys(&self.keyframes, |key| {
++            key.size.filter(|value| valid_size(*value))
++        });
++        let size = evaluate_channel(&size_keys, tick, lerp_vec3)
++            .filter(|value| valid_size(*value));
++
++        let transparency_keys = channel_keys(&self.keyframes, |key| {
++            key.transparency.filter(|value| value.is_finite())
++        });
++        let transparency = evaluate_channel(&transparency_keys, tick, lerp_f32)
++            .filter(|value| value.is_finite())
++            .map(|value| value.clamp(0.0, 1.0));
++
++        let color_keys = channel_keys(&self.keyframes, |key| {
++            key.color
++                .filter(|rgb| rgb.iter().all(|value| value.is_finite()))
++                .map(|rgb| Vec3::new(rgb[0], rgb[1], rgb[2]))
++        });
++        let color = evaluate_channel(&color_keys, tick, lerp_vec3)
++            .filter(|value| value.is_finite())
++            .map(|value| value.clamp(Vec3::ZERO, Vec3::ONE).to_array());
++
++        if size.is_none() && transparency.is_none() && color.is_none() {
++            return None;
++        }
++        Some(PartPropertySample {
++            target: self.target,
++            size,
++            transparency,
++            color,
++        })
++    }
++}
++
++fn valid_size(size: Vec3) -> bool {
++    size.is_finite() && size.x > 0.0 && size.y > 0.0 && size.z > 0.0
++}
++
++/// Interpolate in f64 so valid finite f32 endpoints cannot overflow while
++/// computing the difference (for example, near opposite f32 limits).
++fn lerp_f32(start: f32, end: f32, alpha: f32) -> f32 {
++    ((start as f64) + ((end as f64) - (start as f64)) * (alpha as f64)) as f32
++}
++
++fn lerp_vec3(start: Vec3, end: Vec3, alpha: f32) -> Vec3 {
++    Vec3::new(
++        lerp_f32(start.x, end.x, alpha),
++        lerp_f32(start.y, end.y, alpha),
++        lerp_f32(start.z, end.z, alpha),
++    )
++}
++
++fn channel_keys<T: Copy>(
++    keyframes: &[PartPropertyKeyframe],
++    value: impl Fn(&PartPropertyKeyframe) -> Option<T>,
++) -> Vec<(Tick, T, EasingStyle, EasingDirection)> {
++    // BTreeMap gives deterministic time order and makes the last duplicate tick
++    // win, matching the editor's keyframe upsert semantics.
++    let mut by_tick = BTreeMap::new();
++    for keyframe in keyframes {
++        if let Some(value) = value(keyframe) {
++            by_tick.insert(
++                keyframe.tick,
++                (value, keyframe.easing_style, keyframe.easing_direction),
++            );
++        }
++    }
++    by_tick
++        .into_iter()
++        .map(|(tick, (value, style, direction))| (tick, value, style, direction))
++        .collect()
++}
++
++fn evaluate_channel<T: Copy>(
++    keyframes: &[(Tick, T, EasingStyle, EasingDirection)],
++    tick: Tick,
++    lerp: impl Fn(T, T, f32) -> T,
++) -> Option<T> {
++    let first = *keyframes.first()?;
++    if keyframes.len() == 1 || tick <= first.0 {
++        return Some(first.1);
++    }
++    let last = *keyframes.last()?;
++    if tick >= last.0 {
++        return Some(last.1);
++    }
++
++    for pair in keyframes.windows(2) {
++        let (start_tick, start_value, style, direction) = pair[0];
++        let (end_tick, end_value, _, _) = pair[1];
++        if tick >= start_tick && tick <= end_tick {
++            let span = i64::from(end_tick) - i64::from(start_tick);
++            let elapsed = i64::from(tick) - i64::from(start_tick);
++            let alpha = (elapsed as f64 / span as f64) as f32;
++            let eased = easing_alpha(alpha, style, direction);
++            return Some(lerp(start_value, end_value, eased));
++        }
++    }
++    Some(last.1)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use rbx_dom_weak::types::{Variant, Vector3};
++    use rbx_dom_weak::{InstanceBuilder, WeakDom};
++
++    fn test_document() -> (Document, Ref) {
++        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
++        let workspace = dom.insert(dom.root_ref(), InstanceBuilder::new("Workspace"));
++        let part = dom.insert(
++            workspace,
++            InstanceBuilder::new("Part")
++                .with_property("Size", Variant::Vector3(Vector3::new(1.0, 1.0, 1.0)))
++                .with_property("Transparency", Variant::Float32(0.0))
++                .with_property(
++                    "Color",
++                    Variant::Color3(rbx_dom_weak::types::Color3::new(0.0, 0.0, 0.0)),
++                ),
++        );
++        (Document::from_play_dom(dom, "part_track_test".to_string()), part)
++    }
++
++    #[test]
++    fn samples_independent_size_transparency_and_color_channels() {
++        let (doc, target) = test_document();
++        let track = PartPropertyTrack {
++            target,
++            keyframes: vec![
++                PartPropertyKeyframe {
++                    tick: 0,
++                    size: Some(Vec3::new(1.0, 2.0, 3.0)),
++                    transparency: Some(0.0),
++                    color: Some([0.0, 0.2, 0.4]),
++                    easing_style: EasingStyle::Linear,
++                    easing_direction: EasingDirection::In,
++                },
++                PartPropertyKeyframe {
++                    tick: 100,
++                    size: Some(Vec3::new(3.0, 4.0, 5.0)),
++                    transparency: Some(1.0),
++                    color: Some([1.0, 0.4, 0.8]),
++                    easing_style: EasingStyle::Linear,
++                    easing_direction: EasingDirection::In,
++                },
++            ],
++        };
++
++        let sample = track.sample(&doc, 50).unwrap();
++
++        assert_eq!(sample.size, Some(Vec3::new(2.0, 3.0, 4.0)));
++        assert!((sample.transparency.unwrap() - 0.5).abs() < 1e-6);
++        let color = sample.color.unwrap();
++        assert!((color[0] - 0.5).abs() < 1e-6);
++        assert!((color[1] - 0.3).abs() < 1e-6);
++        assert!((color[2] - 0.6).abs() < 1e-6);
++        // Sampling does not put transient animation values in saveable state.
++        assert!(matches!(doc.prop(target, "Size"), Some(Variant::Vector3(v)) if v.x == 1.0 && v.y == 1.0 && v.z == 1.0));
++        assert!(matches!(doc.prop(target, "Transparency"), Some(Variant::Float32(v)) if v == 0.0));
++    }
++
++    #[test]
++    fn samples_easing_clamps_and_omits_unkeyed_channels() {
++        let (doc, target) = test_document();
++        let track = PartPropertyTrack {
++            target,
++            keyframes: vec![
++                PartPropertyKeyframe {
++                    tick: 0,
++                    size: None,
++                    transparency: Some(0.0),
++                    color: None,
++                    easing_style: EasingStyle::CubicV2,
++                    easing_direction: EasingDirection::In,
++                },
++                PartPropertyKeyframe {
++                    tick: 100,
++                    size: None,
++                    transparency: Some(1.0),
++                    color: None,
++                    easing_style: EasingStyle::Linear,
++                    easing_direction: EasingDirection::In,
++                },
++                PartPropertyKeyframe {
++                    tick: 200,
++                    size: None,
++                    transparency: Some(2.0),
++                    color: None,
++                    easing_style: EasingStyle::Linear,
++                    easing_direction: EasingDirection::In,
++                },
++            ],
++        };
++
++        let sample = track.sample(&doc, 50).unwrap();
++
++        // CubicV2/In at 0.5 is 0.125; absent channels remain absent.
++        assert!((sample.transparency.unwrap() - 0.125).abs() < 1e-6);
++        assert_eq!(sample.size, None);
++        assert_eq!(sample.color, None);
++
++        let endpoint = track.sample(&doc, 200).unwrap();
++        assert_eq!(endpoint.transparency, Some(1.0));
++    }
++
++    #[test]
++    fn clamps_to_endpoints_and_uses_last_key_at_duplicate_tick() {
++        let keys = [
++            PartPropertyKeyframe {
++                tick: 0,
++                size: None,
++                transparency: Some(0.0),
++                color: None,
++                easing_style: EasingStyle::Linear,
++                easing_direction: EasingDirection::In,
++            },
++            PartPropertyKeyframe {
++                tick: 100,
++                size: None,
++                transparency: Some(0.5),
++                color: None,
++                easing_style: EasingStyle::Linear,
++                easing_direction: EasingDirection::In,
++            },
++            PartPropertyKeyframe {
++                tick: 100,
++                size: None,
++                transparency: Some(1.0),
++                color: None,
++                easing_style: EasingStyle::Linear,
++                easing_direction: EasingDirection::In,
++            },
++        ];
++        let channel = channel_keys(&keys, |key| key.transparency);
++        assert_eq!(evaluate_channel(&channel, -20, |a, b, t| a + (b - a) * t), Some(0.0));
++        assert_eq!(evaluate_channel(&channel, 70, |a, b, t| a + (b - a) * t), Some(0.7));
++        assert_eq!(evaluate_channel(&channel, 100, |a, b, t| a + (b - a) * t), Some(1.0));
++        assert_eq!(evaluate_channel(&channel, 150, |a, b, t| a + (b - a) * t), Some(1.0));
++    }
++
++    #[test]
++    fn interpolation_handles_the_full_i32_tick_span() {
++        let keys = [
++            (i32::MIN, 0.0, EasingStyle::Linear, EasingDirection::In),
++            (i32::MAX, 1.0, EasingStyle::Linear, EasingDirection::In),
++        ];
++
++        let value = evaluate_channel(&keys, 0, lerp_f32).unwrap();
++        assert!((value - 0.5).abs() < 1e-6);
++    }
++
++    #[test]
++    fn skips_non_finite_values_and_non_positive_sizes() {
++        let (doc, target) = test_document();
++        let linear = |tick: Tick,
++                      size: Option<Vec3>,
++                      transparency: Option<f32>,
++                      color: Option<[f32; 3]>| PartPropertyKeyframe {
++            tick,
++            size,
++            transparency,
++            color,
++            easing_style: EasingStyle::Linear,
++            easing_direction: EasingDirection::In,
++        };
++        let track = PartPropertyTrack {
++            target,
++            keyframes: vec![
++                linear(
++                    0,
++                    Some(Vec3::new(f32::NAN, 1.0, 1.0)),
++                    Some(f32::NAN),
++                    Some([f32::INFINITY, 0.0, 0.0]),
++                ),
++                linear(
++                    25,
++                    Some(Vec3::new(-1.0, 1.0, 1.0)),
++                    Some(f32::INFINITY),
++                    Some([0.0, f32::NAN, 0.0]),
++                ),
++                linear(
++                    50,
++                    Some(Vec3::new(0.0, 1.0, 1.0)),
++                    None,
++                    None,
++                ),
++                linear(
++                    100,
++                    Some(Vec3::new(4.0, 5.0, 6.0)),
++                    Some(0.75),
++                    Some([0.2, 0.4, 0.6]),
++                ),
++            ],
++        };
++
++        let sample = track.sample(&doc, 0).unwrap();
++
++        assert_eq!(sample.size, Some(Vec3::new(4.0, 5.0, 6.0)));
++        assert_eq!(sample.transparency, Some(0.75));
++        assert_eq!(sample.color, Some([0.2, 0.4, 0.6]));
++    }
++
++    #[test]
++    fn ignores_targets_that_are_not_base_parts() {
++        let (mut doc, _) = test_document();
++        let target = doc.dom.insert(
++            doc.dom.root_ref(),
++            InstanceBuilder::new("Folder")
++                .with_property("Size", Variant::Vector3(Vector3::new(2.0, 2.0, 2.0)))
++                .with_property("Transparency", Variant::Float32(0.25))
++                .with_property(
++                    "Color",
++                    Variant::Color3(rbx_dom_weak::types::Color3::new(0.1, 0.2, 0.3)),
++                ),
++        );
++        let track = PartPropertyTrack {
++            target,
++            keyframes: vec![PartPropertyKeyframe {
++                tick: 0,
++                size: Some(Vec3::splat(8.0)),
++                transparency: Some(1.0),
++                color: Some([1.0, 1.0, 1.0]),
++                easing_style: EasingStyle::Linear,
++                easing_direction: EasingDirection::In,
++            }],
++        };
++
++        assert!(track.sample(&doc, 0).is_none());
++
++        assert!(matches!(doc.prop(target, "Size"), Some(Variant::Vector3(v)) if v.x == 2.0 && v.y == 2.0 && v.z == 2.0));
++        assert!(matches!(doc.prop(target, "Transparency"), Some(Variant::Float32(v)) if v == 0.25));
++        assert!(matches!(doc.prop(target, "Color"), Some(Variant::Color3(c)) if (c.r - 0.1).abs() < 1e-6 && (c.g - 0.2).abs() < 1e-6 && (c.b - 0.3).abs() < 1e-6));
++    }
++}
+diff --git a/src/anim_editor/playback.rs b/src/anim_editor/playback.rs
+index 91d7ead..17828ea 100644
+--- a/src/anim_editor/playback.rs
++++ b/src/anim_editor/playback.rs
+@@ -7,7 +7,9 @@ use crate::anim_editor::constants::{
+     MAX_PLAYBACK_SPEED, MIN_PLAYBACK_SPEED, TICK_FREQUENCY,
+ };
+ use crate::anim_editor::model::{clamp_tick, nearest_tick, tick_to_seconds, Tick};
++use crate::anim_editor::part_tracks::PartPropertySample;
+ use crate::anim_editor::state::{EditorState, PlayState, TimelineUnit};
++use rustudio_core::doc::Document;
+ 
+ /// Advances playback by `dt` seconds.
+ ///
+@@ -82,6 +84,25 @@ pub fn step_playback(state: &mut EditorState, dt: f32) -> bool {
+     }
+ }
+ 
++/// Samples part-property tracks at the current playhead for render-only use.
++///
++/// This function only reads `state` and `doc`; stopping playback, closing the
++/// editor, switching documents, or editing properties requires no restoration
++/// step because no transient values are ever written into the document.
++pub fn part_track_samples_at_playhead(
++    state: &EditorState,
++    doc: &Document,
++) -> Vec<PartPropertySample> {
++    let Some(animation) = state.animation_data.as_ref() else {
++        return Vec::new();
++    };
++    animation
++        .part_tracks
++        .iter()
++        .filter_map(|track| track.sample(doc, state.playback.playhead))
++        .collect()
++}
++
+ /// Resolves the active floor-grid scroll speed in studs per second.
+ pub fn grid_speed_studs_per_sec(state: &EditorState) -> f32 {
+     state
+@@ -309,8 +330,14 @@ pub fn parse_time_input(text: &str, frame_rate: u32, unit: TimelineUnit) -> Opti
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use crate::anim_editor::model::{AnimationData, Keyframe, KeyframeValue, TrackType};
++    use crate::anim_editor::model::{
++        AnimationData, EasingDirection, EasingStyle, Keyframe, KeyframeValue, TrackType,
++    };
++    use crate::anim_editor::part_tracks::{PartPropertyKeyframe, PartPropertyTrack};
+     use crate::anim_editor::state::GridSpeedSetting;
++    use glam::Vec3;
++    use rbx_dom_weak::types::{Variant, Vector3};
++    use rbx_dom_weak::{InstanceBuilder, WeakDom};
+ 
+     fn make_state_with_end(end_tick: Tick, looping: bool) -> EditorState {
+         let mut state = EditorState::new();
+@@ -321,6 +348,56 @@ mod tests {
+         state
+     }
+ 
++    #[test]
++    fn part_track_playback_samples_without_mutating_document() {
++        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
++        let workspace = dom.insert(dom.root_ref(), InstanceBuilder::new("Workspace"));
++        let target = dom.insert(
++            workspace,
++            InstanceBuilder::new("Part")
++                .with_property("Size", Variant::Vector3(Vector3::new(1.0, 1.0, 1.0)))
++                .with_property("Transparency", Variant::Float32(0.0)),
++        );
++        let doc = Document::from_play_dom(dom, "playback_part_track_test".to_string());
++
++        let mut state = make_state_with_end(100, false);
++        state.playback.playhead = 50;
++        state
++            .animation_data
++            .as_mut()
++            .unwrap()
++            .part_tracks
++            .push(PartPropertyTrack {
++                target,
++                keyframes: vec![
++                    PartPropertyKeyframe {
++                        tick: 0,
++                        size: Some(Vec3::ONE),
++                        transparency: Some(0.0),
++                        color: None,
++                        easing_style: EasingStyle::Linear,
++                        easing_direction: EasingDirection::In,
++                    },
++                    PartPropertyKeyframe {
++                        tick: 100,
++                        size: Some(Vec3::splat(3.0)),
++                        transparency: Some(1.0),
++                        color: None,
++                        easing_style: EasingStyle::Linear,
++                        easing_direction: EasingDirection::In,
++                    },
++                ],
++            });
++
++        let samples = part_track_samples_at_playhead(&state, &doc);
++        assert_eq!(samples.len(), 1);
++        assert_eq!(samples[0].target, target);
++        assert_eq!(samples[0].size, Some(Vec3::splat(2.0)));
++        assert_eq!(samples[0].transparency, Some(0.5));
++        assert_eq!(doc.prop(target, "Size"), Some(Variant::Vector3(Vector3::new(1.0, 1.0, 1.0))));
++        assert_eq!(doc.prop(target, "Transparency"), Some(Variant::Float32(0.0)));
++    }
++
+     #[test]
+     fn playback_stops_at_end_when_not_looping() {
+         let mut state = make_state_with_end(2400, false);
+diff --git a/src/anim_editor/rig.rs b/src/anim_editor/rig.rs
+index 75be3bf..6aafa24 100644
+--- a/src/anim_editor/rig.rs
++++ b/src/anim_editor/rig.rs
+@@ -1912,26 +1912,30 @@ pub fn save_clip_to_anim_saves_at(
+         return Err("Rig no longer exists in document".to_string());
+     }
+ 
++    // Fail before folder creation or replacement if extension metadata cannot
++    // be represented and rebound safely.
++    serialization::validate_part_track_save(doc, data)?;
+     let (server_entry, _) = ensure_anim_saves_folder(doc, root_model);
+-
+-    // Replace any existing saved animation with the same name directly so
+-    // periodic autosaves never spam "Delete" onto the place undo stack.
+-    if let Some(existing) = find_direct_child_by_name(doc, server_entry, name) {
+-        if doc.dom.get_by_ref(existing).is_some() {
+-            doc.dom.destroy(existing);
+-            doc.selection.retain(|&r| doc.dom.get_by_ref(r).is_some());
+-        }
+-    }
++    let existing = find_direct_child_by_name(doc, server_entry, name);
+ 
+     let mut named_data = data.clone();
+     named_data.metadata.name = name.to_string();
+ 
+     let clip_ref = if named_data.is_channel_animation() {
+-        serialization::to_curve_animation(doc, server_entry, &named_data, Some(rig))
++        serialization::to_curve_animation(doc, server_entry, &named_data, Some(rig))?
+     } else {
+-        serialization::to_keyframe_sequence(doc, server_entry, &named_data, Some(rig))
++        serialization::to_keyframe_sequence(doc, server_entry, &named_data, Some(rig))?
+     };
+ 
++    // The replacement is fully built before the old clip is destroyed. This
++    // leaves the original saved clip intact on every validation/serialization error.
++    if let Some(existing) = existing.filter(|r| doc.dom.get_by_ref(*r).is_some()) {
++        if existing != clip_ref {
++            doc.dom.destroy(existing);
++            doc.selection.retain(|&r| doc.dom.get_by_ref(r).is_some());
++        }
++    }
++
+     // Tag with Unix timestamp (matching SaveAnimation).
+     let tags = Tags::from(vec![timestamp_secs.to_string()]);
+     doc.set_prop_live(clip_ref, ustr("Tags"), Variant::Tags(tags));
+diff --git a/src/anim_editor/ruanimator_host.rs b/src/anim_editor/ruanimator_host.rs
+new file mode 100644
+index 0000000..d1b1031
+--- /dev/null
++++ b/src/anim_editor/ruanimator_host.rs
+@@ -0,0 +1,41 @@
++//! Dock metadata adapter for the upstream Animation Editor.
++//!
++//! RuANIMATOR uses the existing editor plugin instance and its existing widget
++//! key. Only its visible dock title and Studio placement are adapted here, so
++//! there is one animation state, playback loop, autosave path, and lifecycle.
++
++use crate::plugin_host::native::NativeWidgetSpec;
++
++pub const PLACEMENT_KEY: &str = "ru_animator";
++pub const DISPLAY_NAME: &str = "RuANIMATOR";
++
++/// Present the upstream editor in the RuANIMATOR dock without changing its
++/// stable widget id (and therefore without orphaning saved panel visibility).
++pub fn editor_widget_spec(mut spec: NativeWidgetSpec) -> NativeWidgetSpec {
++    spec.title = DISPLAY_NAME;
++    spec.placement_key = Some(PLACEMENT_KEY);
++    spec.dock_state = "Bottom";
++    spec
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn adapts_only_the_upstream_panel_presentation() {
++        let upstream = NativeWidgetSpec {
++            id: "AnimationEditor",
++            title: "Animation Editor",
++            placement_key: Some("clip_editor"),
++            dock_state: "Bottom",
++            float_size: [900.0, 320.0],
++        };
++        let adapted = editor_widget_spec(upstream);
++        assert_eq!(adapted.id, upstream.id);
++        assert_eq!(adapted.title, DISPLAY_NAME);
++        assert_eq!(adapted.placement_key, Some(PLACEMENT_KEY));
++        assert_eq!(adapted.dock_state, upstream.dock_state);
++        assert_eq!(adapted.float_size, upstream.float_size);
++    }
++}
+diff --git a/src/anim_editor/serialization.rs b/src/anim_editor/serialization.rs
+index 87b75c9..c3c5180 100644
+--- a/src/anim_editor/serialization.rs
++++ b/src/anim_editor/serialization.rs
+@@ -13,6 +13,7 @@ use glam::{Mat3, Quat, Vec3};
+ use rbx_dom_weak::types::{BinaryString, Enum, Ref, Variant};
+ use rbx_dom_weak::{InstanceBuilder, WeakDom};
+ use rustudio_core::doc::Document;
++use serde::{Deserialize, Serialize};
+ use rustudio_core::math::Xform;
+ 
+ use crate::anim_editor::constants::{
+@@ -449,6 +450,339 @@ fn build_hierarchy_paths(
+     paths
+ }
+ 
++// ============================================================================
++// Lossless private extension for BasePart property tracks
++// ============================================================================
++
++const PART_TRACKS_EXTENSION_NAME: &str = "RustudioPartPropertyTracks_v1";
++const PART_TRACKS_EXTENSION_FORMAT: &str = "rustudio-part-property-tracks";
++const PART_TRACKS_EXTENSION_VERSION: u32 = 1;
++const MAX_PART_TRACKS_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
++const MAX_PART_TRACKS: usize = 100_000;
++const MAX_PART_KEYFRAMES: usize = 1_000_000;
++const MAX_PART_TARGET_DEPTH: usize = 1024;
++
++#[derive(Debug, Clone, Serialize, Deserialize)]
++struct SavedPartTracks {
++    format: String,
++    version: u32,
++    tracks: Vec<SavedPartTrack>,
++}
++
++/// JSON numbers are limited to u64 by serde_json's default Number model.
++/// Encode Roblox DOM references as decimal strings so every u128 is lossless;
++/// still accept legacy numeric references that fit in u64.
++mod u128_decimal {
++    use serde::de::{Error, Visitor};
++    use serde::{Deserializer, Serializer};
++    use std::fmt;
++
++    pub fn serialize<S>(value: &u128, serializer: S) -> Result<S::Ok, S::Error>
++    where
++        S: Serializer,
++    {
++        serializer.serialize_str(&value.to_string())
++    }
++
++    struct U128Visitor;
++
++    impl<'de> Visitor<'de> for U128Visitor {
++        type Value = u128;
++
++        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
++            formatter.write_str("a decimal u128 string or a legacy nonnegative JSON integer")
++        }
++
++        fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
++        where
++            E: Error,
++        {
++            Ok(u128::from(value))
++        }
++
++        fn visit_u128<E>(self, value: u128) -> Result<Self::Value, E>
++        where
++            E: Error,
++        {
++            Ok(value)
++        }
++
++        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
++        where
++            E: Error,
++        {
++            value.parse().map_err(E::custom)
++        }
++    }
++
++    pub fn deserialize<'de, D>(deserializer: D) -> Result<u128, D::Error>
++    where
++        D: Deserializer<'de>,
++    {
++        deserializer.deserialize_any(U128Visitor)
++    }
++}
++
++#[derive(Debug, Clone, Serialize, Deserialize)]
++struct SavedPartTrack {
++    /// Fallback for an in-memory/same-document reload. Structural locator is
++    /// authoritative after the document's refs have been regenerated.
++    #[serde(with = "u128_decimal")]
++    target_ref: u128,
++    target_path: Option<Vec<SavedPathSegment>>,
++    keyframes: Vec<SavedPartKeyframe>,
++}
++
++#[derive(Debug, Clone, Serialize, Deserialize)]
++struct SavedPathSegment {
++    class: String,
++    name: String,
++    same_class_name_ordinal: usize,
++}
++
++#[derive(Debug, Clone, Serialize, Deserialize)]
++struct SavedPartKeyframe {
++    tick: Tick,
++    size_bits: Option<[u32; 3]>,
++    transparency_bits: Option<u32>,
++    color_bits: Option<[u32; 3]>,
++    easing_style: u32,
++    easing_direction: u32,
++}
++
++fn part_target_path(doc: &Document, target: Ref) -> Option<Vec<SavedPathSegment>> {
++    let root = doc.dom.root_ref();
++    let mut current = target;
++    let mut reverse_path = Vec::new();
++    loop {
++        if reverse_path.len() >= MAX_PART_TARGET_DEPTH {
++            return None;
++        }
++        let instance = doc.dom.get_by_ref(current)?;
++        let parent = instance.parent();
++        let ordinal = if parent.is_none() {
++            0
++        } else {
++            let parent_instance = doc.dom.get_by_ref(parent)?;
++            let mut matching_count = 0usize;
++            for sibling_ref in parent_instance.children() {
++                let sibling = doc.dom.get_by_ref(*sibling_ref)?;
++                if sibling.class == instance.class && sibling.name == instance.name {
++                    matching_count = matching_count.checked_add(1)?;
++                }
++            }
++            // Structural paths are safe only when every segment is unique.
++            if matching_count != 1 {
++                return None;
++            }
++            0
++        };
++        reverse_path.push(SavedPathSegment {
++            class: instance.class.to_string(),
++            name: instance.name.clone(),
++            same_class_name_ordinal: ordinal,
++        });
++        if current == root {
++            break;
++        }
++        if parent.is_none() {
++            return None;
++        }
++        current = parent;
++    }
++    reverse_path.reverse();
++    Some(reverse_path)
++}
++
++fn resolve_part_target_path(doc: &Document, path: &[SavedPathSegment]) -> Option<Ref> {
++    if path.is_empty() || path.len() > MAX_PART_TARGET_DEPTH {
++        return None;
++    }
++    let mut current = doc.dom.root_ref();
++    let root_segment = path.first()?;
++    if root_segment.same_class_name_ordinal != 0 {
++        return None;
++    }
++    let root_instance = doc.dom.get_by_ref(current)?;
++    if root_instance.class.as_str() != root_segment.class || root_instance.name != root_segment.name {
++        return None;
++    }
++    for segment in &path[1..] {
++        let parent = doc.dom.get_by_ref(current)?;
++        if segment.same_class_name_ordinal != 0 {
++            return None;
++        }
++        let mut matches = parent.children().iter().filter_map(|child_ref| {
++            let child = doc.dom.get_by_ref(*child_ref)?;
++            (child.class.as_str() == segment.class && child.name == segment.name)
++                .then_some(*child_ref)
++        });
++        current = matches.next()?;
++        if matches.next().is_some() {
++            return None;
++        }
++    }
++    doc.dom
++        .get_by_ref(current)
++        .filter(|instance| rustudio_core::doc::is_a(&instance.class, "BasePart"))?;
++    Some(current)
++}
++
++fn valid_part_keyframe_values(
++    size: Option<glam::Vec3>,
++    transparency: Option<f32>,
++    color: Option<[f32; 3]>,
++) -> bool {
++    size.is_none_or(|value| {
++        value.is_finite() && value.x > 0.0 && value.y > 0.0 && value.z > 0.0
++    }) && transparency.is_none_or(|value| value.is_finite() && (0.0..=1.0).contains(&value))
++        && color.is_none_or(|rgb| {
++            rgb.into_iter()
++                .all(|value| value.is_finite() && (0.0..=1.0).contains(&value))
++        })
++        && (size.is_some() || transparency.is_some() || color.is_some())
++}
++
++fn saved_part_tracks(doc: &Document, tracks: &[crate::anim_editor::part_tracks::PartPropertyTrack]) -> Result<SavedPartTracks, String> {
++    let mut saved_tracks = Vec::with_capacity(tracks.len());
++    for (index, track) in tracks.iter().enumerate() {
++        if !doc.dom.get_by_ref(track.target).is_some_and(|i| rustudio_core::doc::is_a(&i.class, "BasePart")) {
++            return Err(format!("Part track {index} target is missing or is not a BasePart"));
++        }
++        let target_path = part_target_path(doc, track.target)
++            .ok_or_else(|| format!("Part track {index} has no unique structural path; refusing unsafe save"))?;
++        saved_tracks.push(SavedPartTrack {
++            target_ref: rbx_dom_weak::ref_order(track.target),
++            target_path: Some(target_path),
++            keyframes: track.keyframes.iter().map(|key| SavedPartKeyframe {
++                tick: key.tick,
++                size_bits: key.size.map(|v| v.to_array().map(f32::to_bits)),
++                transparency_bits: key.transparency.map(f32::to_bits),
++                color_bits: key.color.map(|rgb| rgb.map(f32::to_bits)),
++                easing_style: key.easing_style.to_u32(),
++                easing_direction: key.easing_direction.to_u32(),
++            }).collect(),
++        });
++    }
++    Ok(SavedPartTracks { format: PART_TRACKS_EXTENSION_FORMAT.to_string(), version: PART_TRACKS_EXTENSION_VERSION, tracks: saved_tracks })
++}
++
++/// Validate extension metadata before any save can replace an existing clip.
++pub fn validate_part_track_save(doc: &Document, data: &AnimationData) -> Result<(), String> {
++    if data.part_tracks.is_empty() { return Ok(()); }
++    if data.is_channel_animation() {
++        return Err("CurveAnimation part-property-track persistence is not implemented; refusing to save and lose those tracks".into());
++    }
++    if data.part_tracks.len() > MAX_PART_TRACKS { return Err("Part-track extension exceeds the safe track limit".into()); }
++    let mut total_keys = 0usize;
++    let mut targets = BTreeSet::new();
++    for (index, track) in data.part_tracks.iter().enumerate() {
++        if !targets.insert(rbx_dom_weak::ref_order(track.target)) { return Err(format!("Duplicate part-track target at track {index}; refusing ambiguous save")); }
++        if track.keyframes.len() > MAX_PART_KEYFRAMES { return Err(format!("Part track {index} exceeds the safe keyframe limit")); }
++        total_keys = total_keys.checked_add(track.keyframes.len()).ok_or_else(|| "Part-track keyframe count overflow".to_string())?;
++        if total_keys > MAX_PART_KEYFRAMES { return Err("Part-track extension exceeds the safe total keyframe limit".into()); }
++        for (key_index, key) in track.keyframes.iter().enumerate() {
++            if !valid_part_keyframe_values(key.size, key.transparency, key.color) {
++                return Err(format!("Invalid property values in part track {index}, keyframe {key_index}"));
++            }
++        }
++    }
++    let payload = serde_json::to_vec(&saved_part_tracks(doc, &data.part_tracks)?)
++        .map_err(|error| format!("Failed to encode part-track metadata: {error}"))?;
++    if payload.len() > MAX_PART_TRACKS_PAYLOAD_BYTES { return Err("Part-track extension exceeds the safe payload limit".into()); }
++    Ok(())
++}
++
++fn load_part_tracks(doc: &Document, seq_ref: Ref) -> Result<Vec<crate::anim_editor::part_tracks::PartPropertyTrack>, String> {
++    let seq = doc.dom.get_by_ref(seq_ref).ok_or_else(|| "KeyframeSequence reference not found".to_string())?;
++    let mut payload = None;
++    for child_ref in seq.children() {
++        let Some(child) = doc.dom.get_by_ref(*child_ref) else { continue };
++        if child.name != PART_TRACKS_EXTENSION_NAME {
++            continue;
++        }
++        if child.class.as_str() != "StringValue" {
++            return Err("Part-track extension has an unexpected class; refusing to discard it".to_string());
++        }
++        if payload.is_some() {
++            return Err("Duplicate part-track extensions found; refusing ambiguous data".to_string());
++        }
++        payload = match doc.prop(*child_ref, "Value") {
++            Some(Variant::String(value)) => Some(value),
++            _ => return Err("Part-track extension is missing its StringValue payload".to_string()),
++        };
++    }
++    let Some(payload) = payload else { return Ok(Vec::new()) };
++    if payload.len() > MAX_PART_TRACKS_PAYLOAD_BYTES {
++        return Err("Part-track extension exceeds the safe payload limit".to_string());
++    }
++    let saved: SavedPartTracks = serde_json::from_str(&payload)
++        .map_err(|error| format!("Invalid part-track extension (data preserved): {error}"))?;
++    if saved.format != PART_TRACKS_EXTENSION_FORMAT || saved.version != PART_TRACKS_EXTENSION_VERSION {
++        return Err(format!("Unsupported part-track extension format/version: {}/{}", saved.format, saved.version));
++    }
++    if saved.tracks.len() > MAX_PART_TRACKS {
++        return Err("Part-track extension exceeds the safe track limit".to_string());
++    }
++    let mut tracks = Vec::with_capacity(saved.tracks.len());
++    let mut seen_targets = BTreeSet::new();
++    let mut total_keys = 0usize;
++    for (track_index, saved_track) in saved.tracks.into_iter().enumerate() {
++        if saved_track.target_ref == 0 || saved_track.keyframes.len() > MAX_PART_KEYFRAMES {
++            return Err(format!("Invalid or oversized part track {track_index}; refusing data loss"));
++        }
++        total_keys = total_keys.checked_add(saved_track.keyframes.len())
++            .ok_or_else(|| "Part-track keyframe count overflow".to_string())?;
++        if total_keys > MAX_PART_KEYFRAMES {
++            return Err("Part-track extension exceeds the safe total keyframe limit".to_string());
++        }
++        let raw_ref = Ref::some(saved_track.target_ref);
++        // Every v1 extension is required to carry a structural locator. Without
++        // it we cannot verify a raw ref or safely rebind it after a reload.
++        let path = saved_track.target_path.as_deref()
++            .ok_or_else(|| format!("Part track {track_index} is missing its structural path; refusing unsafe load"))?;
++        let path_ref = resolve_part_target_path(doc, path)
++            .ok_or_else(|| format!("Part track {track_index} structural path is missing or ambiguous; refusing unsafe load"))?;
++        let target = if let Some(instance) = doc.dom.get_by_ref(raw_ref) {
++            if !rustudio_core::doc::is_a(&instance.class, "BasePart") {
++                return Err(format!("Part track {track_index} raw reference exists but is not a BasePart; refusing fallback"));
++            }
++            if path_ref != raw_ref {
++                return Err(format!("Part track {track_index} raw reference conflicts with its structural path"));
++            }
++            raw_ref
++        } else {
++            path_ref
++        };
++        if !seen_targets.insert(rbx_dom_weak::ref_order(target)) {
++            return Err(format!("Duplicate target in part track {track_index}; refusing ambiguous data"));
++        }
++        let mut keyframes = Vec::with_capacity(saved_track.keyframes.len());
++        for (key_index, key) in saved_track.keyframes.into_iter().enumerate() {
++            let easing_style = EasingStyle::from_u32(key.easing_style)
++                .ok_or_else(|| format!("Unknown easing style in part track {track_index}"))?;
++            let easing_direction = EasingDirection::from_u32(key.easing_direction)
++                .ok_or_else(|| format!("Unknown easing direction in part track {track_index}"))?;
++            let size = key.size_bits.map(|v| glam::Vec3::new(f32::from_bits(v[0]), f32::from_bits(v[1]), f32::from_bits(v[2])));
++            let transparency = key.transparency_bits.map(f32::from_bits);
++            let color = key.color_bits.map(|rgb| rgb.map(f32::from_bits));
++            if !valid_part_keyframe_values(size, transparency, color) {
++                return Err(format!("Invalid property values in part track {track_index}, keyframe {key_index}"));
++            }
++            keyframes.push(crate::anim_editor::part_tracks::PartPropertyKeyframe {
++                tick: key.tick,
++                size,
++                transparency,
++                color,
++                easing_style,
++                easing_direction,
++            });
++        }
++        tracks.push(crate::anim_editor::part_tracks::PartPropertyTrack { target, keyframes });
++    }
++    Ok(tracks)
++}
++
+ // ============================================================================
+ // 1. KeyframeSequence <-> AnimationData
+ // ============================================================================
+@@ -551,7 +885,12 @@ pub fn from_keyframe_sequence(
+         }
+     }
+ 
+-    data.metadata.end_tick = end_tick;
++    data.part_tracks = load_part_tracks(doc, seq_ref)?;
++    data.metadata.end_tick = data
++        .part_tracks
++        .iter()
++        .flat_map(|track| track.keyframes.iter().map(|key| key.tick))
++        .fold(end_tick, Tick::max);
+     Ok(data)
+ }
+ 
+@@ -692,7 +1031,8 @@ pub fn to_keyframe_sequence(
+     parent: Ref,
+     data: &AnimationData,
+     rig: Option<&RigCache>,
+-) -> Ref {
++) -> Result<Ref, String> {
++    validate_part_track_save(doc, data)?;
+     let mut seq = InstanceBuilder::new("KeyframeSequence")
+         .with_name(data.metadata.name.clone())
+         .with_property("Loop", Variant::Bool(data.metadata.looping))
+@@ -789,9 +1129,19 @@ pub fn to_keyframe_sequence(
+         seq = seq.with_child(kf_builder);
+     }
+ 
++    if !data.part_tracks.is_empty() {
++        let payload = serde_json::to_string(&saved_part_tracks(doc, &data.part_tracks)?)
++            .map_err(|error| format!("Failed to encode part-track metadata: {error}"))?;
++        seq = seq.with_child(
++            InstanceBuilder::new("StringValue")
++                .with_name(PART_TRACKS_EXTENSION_NAME)
++                .with_property("Value", Variant::String(payload)),
++        );
++    }
++
+     let r = doc.dom.insert(parent, seq);
+     doc.mark_tree(parent);
+-    r
++    Ok(r)
+ }
+ 
+ // ============================================================================
+@@ -1204,7 +1554,10 @@ pub fn to_curve_animation(
+     parent: Ref,
+     data: &AnimationData,
+     rig: Option<&RigCache>,
+-) -> Ref {
++) -> Result<Ref, String> {
++    if !data.part_tracks.is_empty() {
++        return Err("CurveAnimation part-property-track persistence is not implemented; refusing to discard tracks".into());
++    }
+     let mut anim = InstanceBuilder::new("CurveAnimation")
+         .with_name(data.metadata.name.clone())
+         .with_property("Loop", Variant::Bool(data.metadata.looping))
+@@ -1318,7 +1671,7 @@ pub fn to_curve_animation(
+ 
+     let r = doc.dom.insert(parent, anim);
+     doc.mark_tree(parent);
+-    r
++    Ok(r)
+ }
+ 
+ // ============================================================================
+@@ -1447,18 +1800,28 @@ pub fn import_fbx_file(
+ // 4. `.rbxm` / `.rbxmx` Export & Import
+ // ============================================================================
+ 
++/// Reject standalone clip exports that cannot carry the part targets needed
++/// to rebind the project's lossless part-track extension.
++fn validate_clip_export(data: &AnimationData) -> Result<(), String> {
++    if !data.part_tracks.is_empty() {
++        return Err("Standalone Roblox export is disabled for clips with part-property tracks: the exported KeyframeSequence does not contain the target BaseParts, so those tracks cannot be rebound losslessly. Save the clip inside its project instead.".to_string());
++    }
++    Ok(())
++}
++
+ /// Encodes `data` into standalone binary `.rbxm` bytes (`KeyframeSequence` or
+-/// `CurveAnimation`) ready for saving or uploading to Roblox.
++/// `CurveAnimation`) only when all track data is representable without loss.
+ pub fn encode_clip_to_rbxm_bytes(
+     data: &AnimationData,
+     rig: Option<&RigCache>,
+ ) -> Result<Vec<u8>, String> {
++    validate_clip_export(data)?;
+     let mut scratch = Document::new_place();
+     let root = scratch.dom.root_ref();
+     let clip_ref = if data.is_channel_animation() {
+-        to_curve_animation(&mut scratch, root, data, rig)
++        to_curve_animation(&mut scratch, root, data, rig)?
+     } else {
+-        to_keyframe_sequence(&mut scratch, root, data, rig)
++        to_keyframe_sequence(&mut scratch, root, data, rig)?
+     };
+     let mut bytes = Vec::new();
+     rustudio_core::doc::binary_to_writer(&mut bytes, &scratch.dom, &[clip_ref])
+@@ -1474,6 +1837,7 @@ pub fn export_clip_to_rbxm(
+     rig: Option<&RigCache>,
+     path: &Path,
+ ) -> Result<(), String> {
++    validate_clip_export(data)?;
+     let xml = path
+         .extension()
+         .is_some_and(|e| e.eq_ignore_ascii_case("rbxmx") || e.eq_ignore_ascii_case("rbxlx"));
+@@ -1481,9 +1845,9 @@ pub fn export_clip_to_rbxm(
+         let mut scratch = Document::new_place();
+         let root = scratch.dom.root_ref();
+         let clip_ref = if data.is_channel_animation() {
+-            to_curve_animation(&mut scratch, root, data, rig)
++            to_curve_animation(&mut scratch, root, data, rig)?
+         } else {
+-            to_keyframe_sequence(&mut scratch, root, data, rig)
++            to_keyframe_sequence(&mut scratch, root, data, rig)?
+         };
+         let mut out = Vec::new();
+         rbx_xml::to_writer_default(&mut out, &scratch.dom, &[clip_ref])
+@@ -1554,6 +1918,162 @@ mod tests {
+     };
+     use crate::anim_editor::state::{MigrationChoice, ValidationSeverity};
+     use rbx_dom_weak::types::CFrame;
++    use rbx_dom_weak::ustr;
++
++    fn make_part_track_test_doc() -> (Document, Ref, Ref, Ref) {
++        let mut doc = Document::new_place();
++        let workspace = doc.workspace().unwrap();
++        let model = doc.insert(workspace, InstanceBuilder::new("Model").with_name("PartTrackRig"));
++        let first = doc.insert(model, InstanceBuilder::new("Part").with_name("First"));
++        let second = doc.insert(model, InstanceBuilder::new("Part").with_name("Target"));
++        (doc, workspace, first, second)
++    }
++
++    #[test]
++    fn part_tracks_roundtrip_bit_exact_and_rebind_by_structural_locator() {
++        use crate::anim_editor::part_tracks::{PartPropertyKeyframe, PartPropertyTrack};
++
++        let (mut source, source_parent, first, target) = make_part_track_test_doc();
++        let mut animation = AnimationData::new("Part properties");
++        animation.part_tracks.push(PartPropertyTrack {
++            target,
++            keyframes: vec![PartPropertyKeyframe {
++                tick: 1337,
++                size: Some(Vec3::new(1.25, 2.0, 2.75)),
++                transparency: Some(f32::from_bits(0x8000_0000)),
++                color: Some([0.1, 0.25, 1.0]),
++                easing_style: EasingStyle::CubicV2,
++                easing_direction: EasingDirection::Out,
++            }],
++        });
++        let sequence = to_keyframe_sequence(&mut source, source_parent, &animation, None).unwrap();
++        let loaded = from_keyframe_sequence(&source, sequence, 30).unwrap();
++        assert_eq!(loaded.part_tracks.len(), 1);
++        assert_eq!(loaded.part_tracks[0].target, target);
++        let saved = &loaded.part_tracks[0].keyframes[0];
++        let expected = &animation.part_tracks[0].keyframes[0];
++        assert_eq!(saved.tick, expected.tick);
++        assert_eq!(saved.size.unwrap().to_array().map(f32::to_bits), expected.size.unwrap().to_array().map(f32::to_bits));
++        assert_eq!(saved.transparency.unwrap().to_bits(), expected.transparency.unwrap().to_bits());
++        assert_eq!(saved.color.unwrap().map(f32::to_bits), expected.color.unwrap().map(f32::to_bits));
++        assert_eq!(saved.easing_style, expected.easing_style);
++        assert_eq!(saved.easing_direction, expected.easing_direction);
++        assert_eq!(loaded.metadata.end_tick, 1337);
++
++        let extension_ref = source.dom.get_by_ref(sequence).unwrap().children().iter().copied()
++            .find(|child| source.dom.get_by_ref(*child).is_some_and(|inst| inst.name == PART_TRACKS_EXTENSION_NAME))
++            .unwrap();
++        let payload = match source.prop(extension_ref, "Value").unwrap() {
++            Variant::String(value) => value,
++            other => panic!("unexpected extension payload: {other:?}"),
++        };
++        // Use the typed representation: JSON's generic Value cannot preserve
++        // all u128 reference values exactly.
++        let mut saved_payload: SavedPartTracks = serde_json::from_str(&payload).unwrap();
++        saved_payload.tracks[0].target_ref = u128::MAX;
++
++        let (mut reloaded_doc, parent, _reloaded_first, reloaded_target) = make_part_track_test_doc();
++        let reloaded_sequence = reloaded_doc.insert(parent, InstanceBuilder::new("KeyframeSequence").with_name("Reloaded"));
++        reloaded_doc.insert(
++            reloaded_sequence,
++            InstanceBuilder::new("StringValue")
++                .with_name(PART_TRACKS_EXTENSION_NAME)
++                .with_property("Value", Variant::String(serde_json::to_string(&saved_payload).unwrap())),
++        );
++        let rebound = from_keyframe_sequence(&reloaded_doc, reloaded_sequence, 30).unwrap();
++        assert_eq!(rebound.part_tracks[0].target, reloaded_target);
++        let target_parent = reloaded_doc.dom.get_by_ref(reloaded_target).unwrap().parent();
++        reloaded_doc.insert(target_parent, InstanceBuilder::new("Part").with_name("Target"));
++        assert!(from_keyframe_sequence(&reloaded_doc, reloaded_sequence, 30).is_err());
++
++        // A raw ref which still exists must agree with the path; never let it
++        // silently override a path that identifies a different part.
++        saved_payload.tracks[0].target_ref = rbx_dom_weak::ref_order(target);
++        saved_payload.tracks[0].target_path = part_target_path(&source, first);
++        source.set_prop_live(
++            extension_ref,
++            ustr("Value"),
++            Variant::String(serde_json::to_string(&saved_payload).unwrap()),
++        );
++        let error = from_keyframe_sequence(&source, sequence, 30).unwrap_err();
++        assert!(error.contains("conflicts with its structural path"));
++    }
++
++    #[test]
++    fn part_track_save_rejects_invalid_values_before_inserting_clip() {
++        use crate::anim_editor::part_tracks::{PartPropertyKeyframe, PartPropertyTrack};
++
++        let (mut doc, parent, _first, target) = make_part_track_test_doc();
++        let mut animation = AnimationData::new("Invalid metadata");
++        animation.part_tracks.push(PartPropertyTrack {
++            target,
++            keyframes: vec![PartPropertyKeyframe {
++                tick: 1,
++                size: None,
++                transparency: Some(f32::NAN),
++                color: None,
++                easing_style: EasingStyle::Linear,
++                easing_direction: EasingDirection::In,
++            }],
++        });
++        let children_before = doc.dom.get_by_ref(parent).unwrap().children().len();
++        assert!(to_keyframe_sequence(&mut doc, parent, &animation, None).is_err());
++        assert_eq!(doc.dom.get_by_ref(parent).unwrap().children().len(), children_before);
++
++        animation.part_tracks[0].keyframes[0].transparency = Some(0.5);
++        animation.part_tracks[0].keyframes[0].size = Some(Vec3::new(-1.0, 1.0, 1.0));
++        assert!(to_keyframe_sequence(&mut doc, parent, &animation, None).is_err());
++        animation.part_tracks[0].keyframes[0].size = None;
++        animation.part_tracks[0].keyframes[0].transparency = Some(1.1);
++        assert!(validate_part_track_save(&doc, &animation).is_err());
++        animation.part_tracks[0].keyframes[0].transparency = Some(0.5);
++        animation.part_tracks[0].keyframes[0].color = Some([0.1, 1.01, 0.2]);
++        assert!(validate_part_track_save(&doc, &animation).is_err());
++        assert_eq!(doc.dom.get_by_ref(parent).unwrap().children().len(), children_before);
++    }
++
++    #[test]
++    fn part_track_save_rejects_nonunique_path_and_curve_animation() {
++        use crate::anim_editor::part_tracks::PartPropertyTrack;
++
++        let (mut doc, parent, _first, target) = make_part_track_test_doc();
++        let model = doc.dom.get_by_ref(target).unwrap().parent();
++        doc.insert(model, InstanceBuilder::new("Part").with_name("Target"));
++        let mut animation = AnimationData::new("Ambiguous");
++        animation.part_tracks.push(PartPropertyTrack { target, keyframes: Vec::new() });
++        let children_before = doc.dom.get_by_ref(parent).unwrap().children().len();
++        assert!(to_keyframe_sequence(&mut doc, parent, &animation, None).is_err());
++        assert_eq!(doc.dom.get_by_ref(parent).unwrap().children().len(), children_before);
++
++        animation.metadata.is_channel_animation = true;
++        assert!(validate_part_track_save(&doc, &animation).is_err());
++        assert!(to_curve_animation(&mut doc, parent, &animation, None).is_err());
++        assert_eq!(doc.dom.get_by_ref(parent).unwrap().children().len(), children_before);
++    }
++
++    #[test]
++    fn failed_rig_save_preserves_existing_clip() {
++        use crate::anim_editor::part_tracks::PartPropertyTrack;
++
++        let mut doc = Document::new_place();
++        let root = make_simple_r15_rig(&mut doc);
++        let mut rig = build_rig_cache(&doc, root);
++        let original = save_clip_to_anim_saves(
++            &mut doc,
++            &mut rig,
++            &AnimationData::new_rig_animation("Original"),
++            "Original",
++        ).unwrap();
++        let existing_name = doc.dom.get_by_ref(original).unwrap().name.clone();
++
++        let mut invalid = AnimationData::new_rig_animation("Replacement");
++        invalid.part_tracks.push(PartPropertyTrack {
++            target: Ref::some(u128::MAX),
++            keyframes: Vec::new(),
++        });
++        assert!(save_clip_to_anim_saves(&mut doc, &mut rig, &invalid, "Original").is_err());
++        assert_eq!(doc.dom.get_by_ref(original).unwrap().name, existing_name);
++    }
+ 
+     #[test]
+     fn fbx_track_resolves_root_and_namespace() {
+@@ -1675,7 +2195,7 @@ mod tests {
+         anim.set_end_tick();
+ 
+         let ws = doc.workspace().unwrap();
+-        let seq_ref = to_keyframe_sequence(&mut doc, ws, &anim, Some(&rig));
++        let seq_ref = to_keyframe_sequence(&mut doc, ws, &anim, Some(&rig)).unwrap();
+         let back = from_keyframe_sequence(&doc, seq_ref, 30).unwrap();
+ 
+         assert_eq!(back.metadata.name, "WaveClip");
+@@ -1769,7 +2289,7 @@ mod tests {
+         anim.set_end_tick();
+ 
+         let ws = doc.workspace().unwrap();
+-        let curve_ref = to_curve_animation(&mut doc, ws, &anim, Some(&rig));
++        let curve_ref = to_curve_animation(&mut doc, ws, &anim, Some(&rig)).unwrap();
+         let back = from_curve_animation(&doc, curve_ref, 30).unwrap();
+ 
+         assert!(back.is_channel_animation());
+@@ -1843,7 +2363,7 @@ mod tests {
+             anim_saves_ov,
+             &AnimationData::new_rig_animation("OldWalk"),
+             Some(&rig),
+-        );
++        ).unwrap();
+         let (_, has_legacy) = list_anim_saves(&doc, rig_ref);
+         assert!(has_legacy);
+ 
+diff --git a/src/anim_editor/tests.rs b/src/anim_editor/tests.rs
+index e547560..ff5febd 100644
+--- a/src/anim_editor/tests.rs
++++ b/src/anim_editor/tests.rs
+@@ -1013,7 +1013,7 @@ fn curve_editor_promote_convert_tangent_split_serialize_reduce_undo_roundtrip()
+     // 5. to_curve_animation -> from_curve_animation round-trip
+     let ws = doc.workspace().unwrap();
+     let pre_ser = state.animation_data.clone().unwrap();
+-    let ca_ref = serialization::to_curve_animation(&mut doc, ws, &pre_ser, None);
++    let ca_ref = serialization::to_curve_animation(&mut doc, ws, &pre_ser, None).unwrap();
+     let roundtripped = serialization::from_curve_animation(&doc, ca_ref, 30)
+         .expect("from_curve_animation should succeed");
+     assert!(roundtripped.is_channel_animation());
+@@ -1312,7 +1312,7 @@ fn studio_parity_generate_and_eval() {
+         }
+     }
+     kf_data.set_end_tick();
+-    let _kf_seq_ref = serialization::to_keyframe_sequence(&mut doc, ss_ref, &kf_data, Some(&rig_cache));
++    let _kf_seq_ref = serialization::to_keyframe_sequence(&mut doc, ss_ref, &kf_data, Some(&rig_cache)).unwrap();
+ 
+     // ------------------------------------------------------------------------
+     // 2. CurveAnimation covering Vector3Curve, EulerRotationCurve (XYZ/YXZ/ZYX),
+@@ -1675,7 +1675,7 @@ fn studio_parity_generate_and_eval() {
+         }
+     }
+     curve_data.set_end_tick();
+-    let _curve_anim_ref = serialization::to_curve_animation(&mut doc, ss_ref, &curve_data, Some(&rig_cache));
++    let _curve_anim_ref = serialization::to_curve_animation(&mut doc, ss_ref, &curve_data, Some(&rig_cache)).unwrap();
+ 
+     // Write .rbxl via rbx_binary
+     let rbxl_path = out_path.join("anim_parity.rbxl");
+@@ -1919,7 +1919,7 @@ fn curve_animation_decodes_shared_string_values_and_times() {
+     let mut data = state.animation_data.unwrap();
+     data.set_end_tick();
+ 
+-    let ca_ref = serialization::to_curve_animation(&mut doc, ws, &data, Some(&cache));
++    let ca_ref = serialization::to_curve_animation(&mut doc, ws, &data, Some(&cache)).unwrap();
+ 
+     // Convert all FloatCurve / RotationCurve `ValuesAndTimes` props to Variant::SharedString
+     // (as Team Create replication can deliver them).
+@@ -1978,7 +1978,7 @@ fn anim_editor_sync_selection_switches_rigs_and_loads_latest_clip() {
+     );
+     let cache_a = rig::build_rig_cache(&doc_a, rig_a);
+     let clip_a = AnimationData::new_rig_animation("RigA_Clip");
+-    let clip_a_ref = serialization::to_keyframe_sequence(&mut doc_a, entry_a, &clip_a, Some(&cache_a));
++    let clip_a_ref = serialization::to_keyframe_sequence(&mut doc_a, entry_a, &clip_a, Some(&cache_a)).unwrap();
+     doc_a.set_prop_live(
+         clip_a_ref,
+         rbx_dom_weak::ustr("Tags"),
+@@ -1996,7 +1996,7 @@ fn anim_editor_sync_selection_switches_rigs_and_loads_latest_clip() {
+     let cache_b = rig::build_rig_cache(&doc_a, rig_b);
+     let clip_b_old = AnimationData::new_rig_animation("RigB_Old");
+     let clip_b_old_ref =
+-        serialization::to_keyframe_sequence(&mut doc_a, entry_b, &clip_b_old, Some(&cache_b));
++        serialization::to_keyframe_sequence(&mut doc_a, entry_b, &clip_b_old, Some(&cache_b)).unwrap();
+     doc_a.set_prop_live(
+         clip_b_old_ref,
+         rbx_dom_weak::ustr("Tags"),
+@@ -2004,7 +2004,7 @@ fn anim_editor_sync_selection_switches_rigs_and_loads_latest_clip() {
+     );
+     let clip_b_new = AnimationData::new_rig_animation("RigB_Latest");
+     let clip_b_new_ref =
+-        serialization::to_keyframe_sequence(&mut doc_a, entry_b, &clip_b_new, Some(&cache_b));
++        serialization::to_keyframe_sequence(&mut doc_a, entry_b, &clip_b_new, Some(&cache_b)).unwrap();
+     doc_a.set_prop_live(
+         clip_b_new_ref,
+         rbx_dom_weak::ustr("Tags"),
+diff --git a/src/panels.rs b/src/panels.rs
+index d918b15..bb4ebb4 100644
+--- a/src/panels.rs
++++ b/src/panels.rs
+@@ -138,6 +138,7 @@ pub const PLACEMENTS: &[Placement] = &[
+     row("audio_discovery", "Audio Discovery", Bottom, &[TabWith("output")], 0.24),
+     row("texture_viewer", "Texture Viewer", Bottom, &[TabWith("output")], 0.24),
+     row("clip_editor", "Animation Editor", Bottom, &[], 0.3),
++    row("ru_animator", "RuANIMATOR", Bottom, &[], 0.32),
+     row("scene_analysis", "Scene Analysis", Bottom, &[], 0.22),
+     // A narrow full-width strip under all the panes.
+     row("command_bar", "Command Bar", BottomFull, &[], 0.05),
+diff --git a/src/plugin_host/native.rs b/src/plugin_host/native.rs
+index c6641ff..891fcca 100644
+--- a/src/plugin_host/native.rs
++++ b/src/plugin_host/native.rs
+@@ -125,6 +125,10 @@ pub trait NativePlugin: Any {
+ 
+     /// Called once right after the plugin instance is created and added to the host.
+     fn on_load(&mut self) {}
++    /// Whether a dock widget should be shown the first time this plugin loads.
++    fn widget_open_by_default(&self) -> bool {
++        false
++    }
+     /// Called right before the plugin is unloaded/removed from the host.
+     fn on_unload(&mut self, _ctx: &mut NativeHostCtx<'_>) {}
+     /// Called when the editor opens a different place / document.
+@@ -378,13 +382,14 @@ impl NativePluginHost {
+         let mut plugin = (entry.factory)();
+         let meta = plugin.meta();
+         plugin.on_load();
++        let want_open = meta.widget.is_some() && plugin.widget_open_by_default();
+         let id = alloc_id();
+         self.loaded.push(HostedNativePlugin {
+             id,
+             meta,
+             plugin,
+             widget_open: false,
+-            want_open: false,
++            want_open,
+             last_notified_open: false,
+         });
+         self.rev = self.rev.wrapping_add(1);
+@@ -475,7 +480,13 @@ impl NativePluginHost {
+         self.loaded
+             .iter()
+             .filter_map(|p| {
+-                let spec = p.meta.widget?;
++                let mut spec = p.meta.widget?;
++                // RuANIMATOR is a dock presentation of the existing upstream
++                // Animation Editor plugin. Keep its original native id, widget
++                // id, and plugin instance so state and effects are never split.
++                if p.meta.id == crate::anim_editor::host::PLUGIN_ID {
++                    spec = crate::anim_editor::ruanimator_host::editor_widget_spec(spec);
++                }
+                 Some(NativeWidgetView {
+                     plugin_id: p.id,
+                     native_id: p.meta.id,
+@@ -596,6 +607,8 @@ impl NativePluginHost {
+ 
+ /// Registers Rustudio's default suite of modular native Rust plugins into `host`.
+ pub fn register_default_suite(host: &mut NativePluginHost) {
++    // The original Animation Editor instance now owns the RuANIMATOR dock
++    // placement; do not register a second plugin with duplicate animation state.
+     host.register_factory(crate::anim_editor::host::plugin_entry());
+     host.register_factory(crate::command_bar::plugin_entry());
+     super::builtin_suite::register(host);
+diff --git a/src/plugin_host/tests.rs b/src/plugin_host/tests.rs
+index 043ac13..bde013a 100644
+--- a/src/plugin_host/tests.rs
++++ b/src/plugin_host/tests.rs
+@@ -1713,7 +1713,7 @@ fn suite_disable_persists_and_survives_sync_builtin_choices() {
+ }
+ 
+ #[test]
+-fn all_nine_rust_builtin_suite_plugins_register_toggle_and_coordinate_with_choices() {
++fn all_rust_builtin_suite_plugins_register_toggle_and_coordinate_with_choices() {
+     use super::builtin_suite;
+     use rustudio_core::rustudio_settings::{BuiltinToolChoices, ToolImpl};
+ 
+@@ -1733,17 +1733,36 @@ fn all_nine_rust_builtin_suite_plugins_register_toggle_and_coordinate_with_choic
+         builtin_suite::UI_EDITOR_ID,
+     ];
+     let registered: Vec<&str> = host.native().registered().map(|m| m.id).collect();
+-    assert_eq!(registered.len(), expected.len(), "expected all 10 native Rust suite plugins");
++    assert_eq!(
++        registered.len(),
++        expected.len(),
++        "expected all 10 native Rust suite plugins"
++    );
++    assert!(
++        !host.native().has_factory("rustudio_RuAnimatorR4"),
++        "RuANIMATOR must not create a second plugin instance"
++    );
+     for id in expected {
+         assert!(host.native().has_factory(id), "missing factory for {id}");
+     }
+ 
+-    // Default choices load all 9 without starting a Luau EditVm.
++    // Default choices load all 11 without starting a Luau EditVm.
+     host.sync_native_builtins(BuiltinToolChoices::default(), None);
+     assert!(host.edit_lua().is_none());
+     for id in expected {
+         assert!(host.native().is_loaded(id), "{id} should be loaded by default");
+     }
++    let animation_views: Vec<_> = host
++        .native()
++        .widget_views()
++        .into_iter()
++        .filter(|view| view.native_id == crate::anim_editor::host::PLUGIN_ID)
++        .collect();
++    assert_eq!(animation_views.len(), 1, "RuANIMATOR must reuse the upstream editor widget");
++    assert!(animation_views[0].want_open, "RuANIMATOR should open by default");
++    assert_eq!(animation_views[0].spec.id, "AnimationEditor", "keep the persisted widget key stable");
++    assert_eq!(animation_views[0].spec.title, "RuANIMATOR");
++    assert_eq!(animation_views[0].spec.placement_key, Some("ru_animator"));
+ 
+     // Disabling each plugin via suite toggle unloads only that plugin.
+     for id in builtin_suite::ALL_IDS {
+@@ -1783,6 +1802,7 @@ fn all_nine_rust_builtin_suite_plugins_register_toggle_and_coordinate_with_choic
+     }
+     assert!(host.native().is_loaded(crate::command_bar::PLUGIN_ID));
+     assert!(host.native().is_loaded(builtin_suite::ASSET_MANAGER_ID));
++    assert!(!host.native().is_loaded(crate::anim_editor::host::PLUGIN_ID));
+ }
+ 
+ #[test]
