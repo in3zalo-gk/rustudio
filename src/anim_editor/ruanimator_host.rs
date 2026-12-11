@@ -40,7 +40,7 @@ pub struct RuAnimatorPlugin {
 pub fn plugin_entry() -> NativePluginEntry {
     NativePluginEntry {
         meta: META,
-        factory: Box::new(|| Box::new(RuAnimatorPlugin)),
+        factory: Box::new(|| Box::new(RuAnimatorPlugin::default())),
     }
 }
 
