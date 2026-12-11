@@ -58,12 +58,15 @@ pub fn evaluate_track_keyframe(track: &PartPropertyTrack, tick: Tick) -> PartPro
         &channel_keys(&track.keyframes, |key| key.size.filter(|value| valid_size(*value))),
         tick,
         lerp_vec3,
-    );
+    )
+    .map(clamp_non_positive_size_components);
     sampled.transparency = evaluate_channel(
         &channel_keys(&track.keyframes, |key| key.transparency.filter(|value| value.is_finite())),
         tick,
         lerp_f32,
-    );
+    )
+    .filter(|value| value.is_finite())
+    .map(|value| value.clamp(0.0, 1.0));
     sampled.color = evaluate_channel(
         &channel_keys(&track.keyframes, |key| {
             key.color
@@ -95,8 +98,9 @@ impl PartPropertyTrack {
         let size_keys = channel_keys(&self.keyframes, |key| {
             key.size.filter(|value| valid_size(*value))
         });
-        if let Some(value) =
-            evaluate_channel(&size_keys, tick, lerp_vec3).filter(|value| valid_size(*value))
+        if let Some(value) = evaluate_channel(&size_keys, tick, lerp_vec3)
+            .map(clamp_non_positive_size_components)
+            .filter(|value| valid_size(*value))
         {
             doc.set_prop_live(
                 self.target,
@@ -140,6 +144,27 @@ impl PartPropertyTrack {
 
 fn valid_size(size: Vec3) -> bool {
     size.is_finite() && size.x > 0.0 && size.y > 0.0 && size.z > 0.0
+}
+
+/// Elastic easing can overshoot between valid Size keys, yielding non-positive
+/// dimensions or overflowing finite `f32` bounds. Keep the result representable
+/// instead of dropping the whole Size update for that preview tick.
+fn clamp_non_positive_size_components(size: Vec3) -> Vec3 {
+    const MIN_SIZE: f32 = 0.01;
+    fn clamp_component(value: f32) -> f32 {
+        if value <= 0.0 {
+            MIN_SIZE
+        } else if value.is_infinite() {
+            f32::MAX
+        } else {
+            value
+        }
+    }
+    Vec3::new(
+        clamp_component(size.x),
+        clamp_component(size.y),
+        clamp_component(size.z),
+    )
 }
 
 /// Interpolate in f64 so valid finite f32 endpoints cannot overflow while
@@ -707,6 +732,104 @@ mod tests {
 
         let value = evaluate_channel(&keys, 0, lerp_f32).unwrap();
         assert!((value - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn elastic_size_overshoot_keeps_interpolated_size_valid() {
+        let (mut doc, target) = test_document();
+        let track = PartPropertyTrack {
+            target,
+            keyframes: vec![
+                PartPropertyKeyframe {
+                    tick: 0,
+                    size: Some(Vec3::splat(0.01)),
+                    transparency: None,
+                    color: None,
+                    easing_style: EasingStyle::Elastic,
+                    easing_direction: EasingDirection::In,
+                },
+                PartPropertyKeyframe {
+                    tick: 100,
+                    size: Some(Vec3::splat(1000.0)),
+                    transparency: None,
+                    color: None,
+                    easing_style: EasingStyle::Linear,
+                    easing_direction: EasingDirection::In,
+                },
+            ],
+        };
+
+        // Elastic/In at alpha 0.5 is negative, which previously caused the
+        // entire Size channel to be skipped by `apply`.
+        assert_eq!(evaluate_track_keyframe(&track, 50).size, Some(Vec3::splat(0.01)));
+        track.apply(&mut doc, 50);
+        assert!(matches!(doc.prop(target, "Size"), Some(Variant::Vector3(v)) if v == Vec3::splat(0.01)));
+    }
+
+    #[test]
+    fn elastic_size_overflow_saturates_instead_of_skipping_preview() {
+        let (mut doc, target) = test_document();
+        let track = PartPropertyTrack {
+            target,
+            keyframes: vec![
+                PartPropertyKeyframe {
+                    tick: 0,
+                    size: Some(Vec3::splat(0.01)),
+                    transparency: None,
+                    color: None,
+                    easing_style: EasingStyle::Elastic,
+                    easing_direction: EasingDirection::Out,
+                },
+                PartPropertyKeyframe {
+                    tick: 100,
+                    size: Some(Vec3::splat(f32::MAX)),
+                    transparency: None,
+                    color: None,
+                    easing_style: EasingStyle::Linear,
+                    easing_direction: EasingDirection::In,
+                },
+            ],
+        };
+
+        // Elastic/Out at alpha 0.5 exceeds 1.0, overflowing the f32 result
+        // when the destination is f32::MAX.
+        assert_eq!(
+            evaluate_track_keyframe(&track, 50).size,
+            Some(Vec3::splat(f32::MAX)),
+        );
+        track.apply(&mut doc, 50);
+        assert!(matches!(doc.prop(target, "Size"), Some(Variant::Vector3(v)) if v == Vec3::splat(f32::MAX)));
+    }
+
+    #[test]
+    fn inserted_transparency_matches_clamped_elastic_preview() {
+        let (mut doc, target) = test_document();
+        let track = PartPropertyTrack {
+            target,
+            keyframes: vec![
+                PartPropertyKeyframe {
+                    tick: 0,
+                    size: None,
+                    transparency: Some(0.0),
+                    color: None,
+                    easing_style: EasingStyle::Elastic,
+                    easing_direction: EasingDirection::In,
+                },
+                PartPropertyKeyframe {
+                    tick: 100,
+                    size: None,
+                    transparency: Some(1.0),
+                    color: None,
+                    easing_style: EasingStyle::Linear,
+                    easing_direction: EasingDirection::In,
+                },
+            ],
+        };
+
+        let sampled = evaluate_track_keyframe(&track, 50);
+        track.apply(&mut doc, 50);
+        assert_eq!(sampled.transparency, Some(0.0));
+        assert!(matches!(doc.prop(target, "Transparency"), Some(Variant::Float32(value)) if value == 0.0));
     }
 
     #[test]

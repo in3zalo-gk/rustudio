@@ -61,6 +61,12 @@ impl NativePlugin for RuAnimatorPlugin {
         true
     }
 
+    fn on_place_changed(&mut self, _ctx: &mut NativeHostCtx<'_>) {
+        // Instance refs are document-local and may be reused in the next place.
+        // Drop selections and any success/error message from the old document.
+        self.part_attacher = PartAttacher::default();
+    }
+
     fn render_widget(&mut self, ui: &mut Ui, ctx: &mut NativeHostCtx<'_>) {
         ui.label(format!("Documento: {}", ctx.doc.title));
         self.part_attacher.render(ui, ctx.doc, ctx.is_playing);
@@ -78,5 +84,24 @@ mod tests {
         assert_ne!(entry.meta.capability, Some(crate::anim_editor::host::CAPABILITY));
         assert_eq!(entry.meta.widget.unwrap().placement_key, Some(PLACEMENT_KEY));
         assert_ne!(PLACEMENT_KEY, "clip_editor");
+    }
+
+    #[test]
+    fn place_change_lifecycle_hook_is_safe_for_a_fresh_document() {
+        let mut plugin = RuAnimatorPlugin::default();
+        let mut doc = rustudio_core::doc::Document::new_place();
+        let mut cam = rustudio_render::camera::Camera::default();
+        let mut requests = Vec::new();
+        let mut ctx = NativeHostCtx {
+            doc: &mut doc,
+            cam: &mut cam,
+            is_playing: false,
+            play_side: None,
+            interactive: false,
+            requests: &mut requests,
+        };
+
+        plugin.on_place_changed(&mut ctx);
+        assert_eq!(plugin.meta().id, PLUGIN_ID);
     }
 }
