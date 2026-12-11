@@ -2,11 +2,11 @@
 
 ## Resultado atual
 
-A candidata está isolada na branch local `sync/upstream-0ec507-ruanimator`, baseada no upstream `0ec5072ee7d0b9f737fa32687f634f93d4974015`. A `main` do fork continua em `ea8eb6c2f549614092ef33480692a858dc9a078d`; essa revisão é ancestral da candidata. Foram integrados os 13 commits publicados depois do upstream `5996384`, além dos quatro commits upstream anteriores (`dee8f15`, `3a24510`, `5fafd12`, `5996384`).
+Esta auditoria está na worktree isolada `/home/daytona/workspace/ruanimator-ui-work`, branch `work/ruanimator-r4-gap-fixes`, iniciada em `33d4f90`. A candidata parte do upstream `0ec5072ee7d0b9f737fa32687f634f93d4974015`; a `main` do fork não foi modificada. Foram integrados os 13 commits publicados depois do upstream `5996384`, além dos quatro commits upstream anteriores (`dee8f15`, `3a24510`, `5fafd12`, `5996384`).
 
-O port parcial existente foi reaplicado sem conflito textual. Os 13 commits novos do upstream não alteram os mesmos caminhos que o port. Nenhum caminho de licença foi alterado no diff da candidata em relação à `main` do fork. A candidata não foi enviada ao GitHub e a `main` não foi modificada.
+O port continua **parcial e não é equivalente ao RuANIMATOR r4 completo**. O Android r4 é um editor integrado; em Rustudio há um host/widget separado sem controles de edição funcionais. O núcleo de avaliação e a extensão de persistência são componentes isolados, não uma experiência completa do editor. A nova correção desta branch inclui ticks de part tracks na sumarização do modelo, permitindo que navegação e snapping genéricos encontrem esses keyframes.
 
-O port continua **parcial**. O widget dedicado é separado do Animation Editor upstream, mas ainda não tem controles de edição funcionais. O núcleo de avaliação de propriedades existe, porém não equivale a uma integração funcional completa do ruAnimator r4. Alterações locais anteriores foram preservadas em stash e não foram incluídas.
+A worktree não foi publicada e não houve alteração da `main`. Alterações locais anteriores preservadas em stash não foram incluídas.
 
 ## Upstream incorporado
 
@@ -28,25 +28,24 @@ Treze commits após `59963840669eef0e2145154ef2a9b709d9e9e957`:
 - `0cb0fb8`: ferramenta Weld nativa, fallback de plugins e dicas de ferramentas.
 - `0ec5072`: depth clamping por hardware para sombras solares e roughness de Plastic.
 
-## Fontes e escopo do port
+## Comparação de escopo: r4 original × port
 
-- Android: `GoyDevv/Rustudio-Android`, `v1.1.2r4`, commit `664f91174efbf2dfcb475ca4051718faa1a9a05c`, `src/anim_editor.rs`.
-- O upstream já possui `src/anim_editor/`; o port não substitui essa arquitetura pelo arquivo monolítico Android.
-- `src/anim_editor/part_tracks.rs` define keyframes/trilhas para propriedades de peças e avalia tamanho, transparência e cor, com easing e validação.
-- `src/anim_editor/serialization.rs` contém extensão de metadados para `KeyframeSequence`, com validações contra dados ambíguos ou descarte silencioso; trilhas em `CurveAnimation` continuam sem suporte.
-- `src/anim_editor/ruanimator_host.rs` registra o widget separado `ru_animator`; interface e fluxo de edição continuam incompletos.
-- A edição visual das trilhas, timeline, undo/redo, playback e ligação da persistência ao fluxo completo não foram demonstrados como integrados. Trilhas de câmera/VFX e ferramentas laterais Android não foram portadas.
-- O módulo de trilhas conserva atribuição à implementação Android v1.1.2r4 e referência GPL-3.0. Nenhum arquivo de licença do fork/upstream foi modificado.
+- Fonte original: `GoyDevv/Rustudio-Android`, release `v1.1.2r4`, commit `664f91174efbf2dfcb475ca4051718faa1a9a05c`, `src/anim_editor.rs`: trata-se do editor Android integrado, não apenas do componente de trilhas externas.
+- Rustudio upstream já tem `src/anim_editor/`; trazer o arquivo monolítico substituiria indevidamente arquitetura e UI. O port adaptado atual registra apenas um widget separado.
+- **Existe parcialmente:** `part_tracks.rs` modela keyframes externos e interpola Size, Transparency e Color; inclui validação e preview reversível. `model.rs` guarda `AnimationData.part_tracks`; `serialization.rs` persiste extensão JSON validada em `KeyframeSequence`.
+- **Corrigido nesta branch:** `AnimationData::get_summary_ticks()` agora inclui ticks externos e deduplica/ordena via `BTreeSet`, atendendo também `get_summary_ticks_in_range`, snapping (`ops.rs`) e skip anterior/próximo (`playback.rs`). Teste de regressão em `part_tracks.rs` valida ordenação, deduplicação e intervalo.
+- **Bloqueadores para declarar completo:** `ruanimator_host.rs` ainda não entrega UI funcional; faltam criação/seleção/edição/apagamento de trilhas e keyframes de peça, timeline e comandos integrados, além de captura de undo/redo nas operações dessas trilhas. A sincronização de preview é somente uma função helper, sem prova de acionamento em todo caminho de scrub/playback/fechamento de documento.
+- **Paridade ausente:** extensão não tem serialização em `CurveAnimation`; referências a BasePart são rebindadas pelo codec, não constituem um mecanismo robusto de alvo persistente em qualquer fluxo. Recursos laterais Android (câmera/VFX e ferramentas afins) não foram portados. O port não demonstra paridade de UX nem execução em aparelho Android.
+- Arquivos reservados neste trabalho (`ui_part_tracks.rs`, `host.rs`, `ui_main.rs`, `mod.rs`) foram deixados para o outro agente. O módulo portado mantém atribuição à implementação Android/GPL-3.0; nenhum arquivo de licença foi alterado.
 
 ## Verificações e bloqueios
 
-- `git diff --check HEAD`: passou.
-- Caminhos alterados pelo port e pelos 13 commits upstream: sem sobreposição.
-- Teste de proxy `node --test proxy/test/worker.test.mjs`: 12 passaram, 0 falharam.
-- `cargo` e `rustc` não estão disponíveis. Não foi possível executar testes Rust, build, CI desta branch ou teste em dispositivo; portanto, a integração ainda não está validada funcionalmente.
-- A branch ainda não foi publicada: o acesso Git por HTTPS/SSH não dispõe de credenciais de escrita. Não houve force push.
-- Nenhum APK foi produzido. O APK experimental do CI antigo (#4, SHA `fc82938`) pertence a outra candidata baseada em `3a24510` e não valida esta branch.
+- `git diff --check`: passou após as alterações.
+- Teste Rust novo `part_track_ticks_are_in_summary_for_navigation_and_snapping`: incluído, mas não executado porque `cargo` e `rustc` não estão disponíveis.
+- O teste de proxy anterior (`node --test proxy/test/worker.test.mjs`) passou 12/12; ele não cobre este código Rust.
+- Sem teste Rust, CI Rust, build Android ou teste em dispositivo, integração permanece **não validada**; não há base para afirmar que o APK r4 está completo.
+- A branch não foi publicada e não há APK produzido por esta candidata. O APK experimental do CI antigo (#4, SHA `fc82938`) é de outra candidata e não valida esta branch.
 
 ## Próximo passo técnico
 
-Disponibilizar acesso Git de escrita para publicar esta branch isolada e executar nela os testes Rust/CI completos. Só então revisar os resultados e decidir sobre atualizar a `main` ou gerar APK. Até lá, manter a candidata como trabalho local não validado.
+Integrar a UI de trilhas e os handlers de host reservados, garantir persistência/undo/redo e ciclo de vida do preview, então instalar Rust toolchain e executar testes/CI e build Android em ambiente com espaço. Manter esta worktree como candidata local até validar em dispositivo; só depois considerar publicar ou gerar APK.
