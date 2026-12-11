@@ -26,6 +26,9 @@ use crate::anim_editor::ui_timeline::{timeline_ruler_height, TimelineMetrics};
 /// horizontal drags directly to playhead scrubbing without intercepting them.
 pub const ANIM_TIMELINE_NO_SCROLL_RECT_KEY: &str = "anim_timeline_no_scroll_rect";
 
+/// Temp-data key recording the egui frame in which shared playback advanced.
+const ANIM_PLAYBACK_LAST_ADVANCED_FRAME_KEY: &str = "anim_playback_last_advanced_frame";
+
 /// Per-frame side effects emitted by [`show_animation_editor_panel`] for the host editor.
 #[derive(Debug, Default)]
 pub struct PanelFrameResult {
@@ -68,8 +71,10 @@ pub fn show_animation_editor_panel(
         return result;
     }
 
-    // Advance playback heartbeat if Play or Reverse.
-    if advance_playback(state, dt) {
+    // Both dock surfaces can render this shared state in one egui frame. Only
+    // the first render advances playback; later renders still draw the updated
+    // playhead without consuming the frame's dt again.
+    if advance_playback_once_per_frame(ui.ctx(), state, dt) {
         result.needs_rig_step = true;
         ui.ctx().request_repaint();
     }
@@ -542,6 +547,33 @@ pub fn show_animation_editor_panel(
 // ============================================================================
 // Playback Heartbeat
 // ============================================================================
+
+/// Advances shared playback at most once per egui frame, even if multiple
+/// dock surfaces render the same `EditorState`.
+fn advance_playback_once_per_frame(
+    ctx: &egui::Context,
+    state: &mut EditorState,
+    dt: f32,
+) -> bool {
+    if !matches!(state.playback.play_state, PlayState::Play | PlayState::Reverse)
+        || state.animation_data.is_none()
+    {
+        return false;
+    }
+
+    let frame_nr = ctx.cumulative_frame_nr();
+    let frame_id = egui::Id::new(ANIM_PLAYBACK_LAST_ADVANCED_FRAME_KEY);
+    let already_advanced = ctx.data_mut(|data| {
+        if data.get_temp::<u64>(frame_id) == Some(frame_nr) {
+            true
+        } else {
+            data.insert_temp(frame_id, frame_nr);
+            false
+        }
+    });
+
+    !already_advanced && advance_playback(state, dt)
+}
 
 fn advance_playback(state: &mut EditorState, dt: f32) -> bool {
     let play_state = state.playback.play_state;

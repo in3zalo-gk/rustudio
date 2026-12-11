@@ -1110,6 +1110,7 @@ fn show_timeline_context_menu(
 
     resp.context_menu(|ui| {
         pause(state);
+        let can_edit = !state.read_only;
         let has_sel = !is_selection_empty(&state.selected_keyframes);
         let multi_ticks = has_multiple_selected_ticks(&state.selected_keyframes);
         let is_channel = state.is_channel_animation();
@@ -1127,7 +1128,7 @@ fn show_timeline_context_menu(
             })
             .unwrap_or(state.playback.playhead);
 
-        if ui.button("Add Keyframe").clicked() {
+        if ui.add_enabled(can_edit, egui::Button::new("Add Keyframe")).clicked() {
             if let (Some(inst), Some(path)) = (
                 state.right_click_context.instance_name.clone(),
                 state.right_click_context.path.clone(),
@@ -1149,7 +1150,7 @@ fn show_timeline_context_menu(
 
         ui.separator();
 
-        if ui.add_enabled(has_sel, egui::Button::new("Cut")).clicked() {
+        if ui.add_enabled(has_sel && can_edit, egui::Button::new("Cut")).clicked() {
             crate::anim_editor::ops::copy_selected_keyframes(state);
             crate::anim_editor::ops::delete_selected_keyframes(state);
             action = DopeSheetAction::KeyframesModified;
@@ -1160,7 +1161,7 @@ fn show_timeline_context_menu(
             ui.close();
         }
         if ui
-            .add_enabled(can_paste, egui::Button::new("Paste"))
+            .add_enabled(can_paste && can_edit, egui::Button::new("Paste"))
             .clicked()
         {
             crate::anim_editor::ops::paste_keyframes(state, state.playback.playhead);
@@ -1168,7 +1169,7 @@ fn show_timeline_context_menu(
             ui.close();
         }
         if ui
-            .add_enabled(has_sel, egui::Button::new("Delete"))
+            .add_enabled(has_sel && can_edit, egui::Button::new("Delete"))
             .clicked()
         {
             crate::anim_editor::ops::delete_selected_keyframes(state);
@@ -1176,7 +1177,7 @@ fn show_timeline_context_menu(
             ui.close();
         }
         if ui
-            .add_enabled(has_sel, egui::Button::new("Reset Selected"))
+            .add_enabled(has_sel && can_edit, egui::Button::new("Reset Selected"))
             .clicked()
         {
             crate::anim_editor::ops::reset_selected_keyframes(state);
@@ -1187,7 +1188,7 @@ fn show_timeline_context_menu(
         ui.separator();
 
         if is_channel {
-            ui.add_enabled_ui(has_sel, |ui| {
+            ui.add_enabled_ui(has_sel && can_edit, |ui| {
                 ui.menu_button("Interpolation Mode", |ui| {
                     for &mode in KEY_INTERPOLATION_MODE_ORDER {
                         if ui.button(mode.as_str()).clicked() {
@@ -1203,7 +1204,7 @@ fn show_timeline_context_menu(
                 });
             });
         } else {
-            ui.add_enabled_ui(has_sel, |ui| {
+            ui.add_enabled_ui(has_sel && can_edit, |ui| {
                 ui.menu_button("Easing Style", |ui| {
                     for &style in EASING_STYLE_ORDER {
                         if ui.button(style.display_text()).clicked() {
@@ -1235,7 +1236,7 @@ fn show_timeline_context_menu(
 
         ui.separator();
 
-        if ui.button("Rename Keyframe...").clicked() {
+        if ui.add_enabled(can_edit, egui::Button::new("Rename Keyframe...")).clicked() {
             let existing = state
                 .animation_data
                 .as_ref()
@@ -1250,7 +1251,7 @@ fn show_timeline_context_menu(
             ui.close();
         }
         if ui
-            .add_enabled(multi_ticks, egui::Button::new("Change Duration..."))
+            .add_enabled(multi_ticks && can_edit, egui::Button::new("Change Duration..."))
             .clicked()
         {
             action = DopeSheetAction::OpenChangeDurationDialog;

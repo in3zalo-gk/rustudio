@@ -12,7 +12,9 @@ use rustudio_core::doc::Document;
 use crate::anim_editor::part_tracks::{PartPropertyPreview, PartPropertyTrack};
 use crate::anim_editor::state::{EditorState, PlayState, TimelineUnit};
 
-/// Updates part-property preview and restores the baseline if no clip is active.
+/// Applies part-property tracks for the current playhead as a reversible live
+/// preview. Call after playhead changes from either scrubbing or playback; pass
+/// `None` when no clip is active to restore the previous preview baseline.
 pub fn sync_part_track_preview(
     doc: &mut Document,
     preview: &mut PartPropertyPreview,

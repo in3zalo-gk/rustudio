@@ -195,6 +195,9 @@ pub fn value_changed(
 
 /// Adds a new top-level track to `instance`, committing an undo waypoint and rebuilding `tracks`.
 pub fn add_track(state: &mut EditorState, instance: &str, name: &str, track_type: TrackType) {
+    if state.read_only {
+        return;
+    }
     let Some(anim) = state.animation_data.as_ref() else {
         return;
     };
@@ -218,6 +221,9 @@ pub fn add_track(state: &mut EditorState, instance: &str, name: &str, track_type
 
 /// Deletes a top-level track from `instance`, committing an undo waypoint and pruning selection.
 pub fn delete_track(state: &mut EditorState, instance: &str, name: &str) {
+    if state.read_only {
+        return;
+    }
     let exists = state
         .animation_data
         .as_ref()
@@ -238,6 +244,9 @@ pub fn delete_track(state: &mut EditorState, instance: &str, name: &str) {
 
 /// Clears all keyframes on the track (and its components) at `(instance, path)`.
 pub fn clear_track(state: &mut EditorState, instance: &str, path: &[String]) {
+    if state.read_only {
+        return;
+    }
     let exists = state
         .animation_data
         .as_ref()
@@ -304,6 +313,9 @@ pub fn begin_keyframe_drag(
     pivot_value: Option<f32>,
     mode: DragMode,
 ) {
+    if state.read_only {
+        return;
+    }
     let Some(anim) = state.animation_data.as_ref() else {
         return;
     };
@@ -355,6 +367,9 @@ pub fn begin_keyframe_drag(
 /// Moves all selected keyframes cleanly from the pre-drag `DragContext::Keyframes` snapshot
 /// (`Thunks/Selection/MoveSelectedKeyframes`), with zero compounding drift.
 pub fn update_keyframe_drag(state: &mut EditorState, target_tick: Tick, delta_value: Option<f32>) {
+    if state.read_only {
+        return;
+    }
     let Some(DragContext::Keyframes {
         animation_data: orig_anim,
         selected_keyframes: orig_selected,
@@ -439,6 +454,9 @@ pub fn update_keyframe_drag(state: &mut EditorState, target_tick: Tick, delta_va
 /// Scales all selected keyframes around `pivot_tick` from the pre-drag `DragContext::Keyframes`
 /// snapshot using exact two-pass anti-overwrite ordering (`ScaleSelectedKeyframes`).
 pub fn update_keyframe_scale(state: &mut EditorState, new_tick: Tick) {
+    if state.read_only {
+        return;
+    }
     let Some(ctx) = state.drag_context.as_mut() else {
         return;
     };
@@ -560,7 +578,10 @@ pub fn end_drag(state: &mut EditorState, commit: bool) {
 /// Deletes all selected keyframes (`DeleteSelectedKeyframes`).
 /// Any top-level track that becomes completely empty after deletion is removed.
 pub fn delete_selected_keyframes(state: &mut EditorState) {
-    if is_selection_empty(&state.selected_keyframes) || state.animation_data.is_none() {
+    if state.read_only
+        || is_selection_empty(&state.selected_keyframes)
+        || state.animation_data.is_none()
+    {
         return;
     }
     add_waypoint(state);
@@ -605,7 +626,10 @@ pub fn delete_selected_keyframes(state: &mut EditorState) {
 /// Resets the value of every selected keyframe to its track type's default value
 /// (`ResetSelectedKeyframes`), keeping the current selection intact.
 pub fn reset_selected_keyframes(state: &mut EditorState) {
-    if is_selection_empty(&state.selected_keyframes) || state.animation_data.is_none() {
+    if state.read_only
+        || is_selection_empty(&state.selected_keyframes)
+        || state.animation_data.is_none()
+    {
         return;
     }
     add_waypoint(state);
@@ -693,6 +717,9 @@ pub fn copy_selected_keyframes(state: &mut EditorState) {
 /// auto-creates missing top-level tracks, overwrites existing keyframes at the
 /// destination tick, and sets `notifications.cannot_paste_error = true` on type mismatch.
 pub fn paste_keyframes(state: &mut EditorState, target_tick: Tick) {
+    if state.read_only {
+        return;
+    }
     let copied = match &state.clipboard {
         Clipboard::Keyframes(m) | Clipboard::Channels(m) if !m.is_empty() => m.clone(),
         _ => return,
@@ -783,7 +810,10 @@ pub fn paste_keyframes(state: &mut EditorState, target_tick: Tick) {
 
 /// Applies `patch` to every selected keyframe (`SetSelectedKeyframeData`).
 pub fn set_selected_keyframe_data(state: &mut EditorState, patch: KeyframePatch) {
-    if is_selection_empty(&state.selected_keyframes) || state.animation_data.is_none() {
+    if state.read_only
+        || is_selection_empty(&state.selected_keyframes)
+        || state.animation_data.is_none()
+    {
         return;
     }
     add_waypoint(state);
@@ -814,6 +844,9 @@ pub fn set_keyframe_tangent(
     side: TangentSide,
     slope: Option<f32>,
 ) {
+    if state.read_only {
+        return;
+    }
     let exists = state
         .animation_data
         .as_ref()
@@ -854,7 +887,7 @@ pub fn set_keyframe_tangent(
 
 /// Renames the summary keyframe at `tick` (`Thunks/RenameKeyframe`).
 pub fn rename_keyframe(state: &mut EditorState, tick: Tick, new_name: String) {
-    if state.animation_data.is_none() {
+    if state.read_only || state.animation_data.is_none() {
         return;
     }
     add_waypoint(state);
@@ -870,6 +903,9 @@ pub fn rename_keyframe(state: &mut EditorState, tick: Tick, new_name: String) {
 /// Promotes a `KeyframeSequence`-style animation to a Channel/Curve animation using
 /// `state.settings.default_rotation_type` and `state.settings.default_euler_angles_order`.
 pub fn promote_to_curves(state: &mut EditorState) {
+    if state.read_only {
+        return;
+    }
     let should_promote = state
         .animation_data
         .as_ref()
@@ -902,7 +938,7 @@ pub fn convert_track_rotation(
     path: &[String],
     to_euler: bool,
 ) {
-    if path.is_empty() || state.animation_data.is_none() {
+    if state.read_only || path.is_empty() || state.animation_data.is_none() {
         return;
     }
 
@@ -961,7 +997,7 @@ pub fn set_track_euler_angles_order(
     path: &[String],
     order: RotationOrder,
 ) {
-    if path.is_empty() || state.animation_data.is_none() {
+    if state.read_only || path.is_empty() || state.animation_data.is_none() {
         return;
     }
 
@@ -1007,6 +1043,9 @@ pub fn set_track_euler_angles_order(
 /// Inserts a curve-preserving split keyframe at `tick` on `(instance, path)`
 /// (`Thunks/SplitTrack`).
 pub fn split_track_at_tick(state: &mut EditorState, instance: &str, path: &[String], tick: Tick) {
+    if state.read_only {
+        return;
+    }
     let exists = state
         .animation_data
         .as_ref()
@@ -1029,7 +1068,7 @@ pub fn split_track_at_tick(state: &mut EditorState, instance: &str, path: &[Stri
 /// strips non-finite (`NaN`/`Inf`) keyframes, repairs out-of-order `keyframes` arrays,
 /// and removes empty top-level tracks.
 pub fn sanitize_animation(state: &mut EditorState) {
-    if state.animation_data.is_none() {
+    if state.read_only || state.animation_data.is_none() {
         return;
     }
 
@@ -1104,6 +1143,9 @@ pub fn snap_to_nearest_keyframe(data: &AnimationData, tick: Tick, px_per_tick: f
 /// Updates `state.playback.editing_length` (at least `end_tick` and `TICK_FREQUENCY`)
 /// and resets horizontal scroll/zoom (`Thunks/UpdateEditingLength`).
 pub fn update_editing_length(state: &mut EditorState, new_length: Tick) {
+    if state.read_only {
+        return;
+    }
     let Some(anim) = state.animation_data.as_ref() else {
         return;
     };
@@ -1544,6 +1586,44 @@ mod tests {
         state.settings.snap_mode = SnapMode::None;
         create_new_animation(&mut state, "TestAnim".to_string());
         state
+    }
+
+    #[test]
+    fn read_only_state_blocks_track_and_keyframe_mutations() {
+        let mut state = make_state_with_anim();
+        let path = vec!["Head".to_string()];
+        value_changed(
+            &mut state,
+            "Root",
+            &path,
+            TrackType::CFrame,
+            80,
+            KeyframeValue::CFrame(Xform {
+                pos: Vec3::new(1.0, 2.0, 3.0),
+                rot: Mat3::IDENTITY,
+            }),
+            false,
+        );
+        select_keyframe(&mut state, "Root", &path, 80, false);
+        copy_selected_keyframes(&mut state);
+        let before = state.animation_data.clone();
+        let history_len = state.history.past.len();
+
+        state.read_only = true;
+        add_track(&mut state, "Root", "NewTrack", TrackType::Number);
+        delete_track(&mut state, "Root", "Head");
+        clear_track(&mut state, "Root", &path);
+        delete_selected_keyframes(&mut state);
+        reset_selected_keyframes(&mut state);
+        set_selected_keyframe_data(&mut state, KeyframePatch::default());
+        set_keyframe_tangent(&mut state, "Root", &path, 80, TangentSide::Right, Some(2.0));
+        rename_keyframe(&mut state, 80, "renamed".to_string());
+        paste_keyframes(&mut state, 160);
+        begin_keyframe_drag(&mut state, 80, None, DragMode::Keyframe);
+
+        assert_eq!(state.animation_data, before);
+        assert_eq!(state.history.past.len(), history_len);
+        assert!(state.drag_context.is_none());
     }
 
     #[test]
