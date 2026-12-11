@@ -275,7 +275,7 @@ fn default_key(doc: &Document, target: Ref, tick: Tick) -> PartPropertyKeyframe 
     let transparency = doc
         .prop(target, "Transparency")
         .and_then(|value| match value {
-            Variant::Float32(value) => Some(*value),
+            Variant::Float32(value) => Some(value),
             _ => None,
         })
         .unwrap_or(0.0);
