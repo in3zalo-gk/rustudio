@@ -623,36 +623,30 @@ impl Gui {
                 self.surface_specs.clear();
                 self.root_props.clear();
                 self.surface_geo.clear();
-                self.world_roots = match ws {
-                    Some(ws) => d
-                        .dom
-                        .descendants_of(ws)
-                        .filter(|i| i.class == "SurfaceGui" || i.class == "BillboardGui")
-                        .map(|i| i.referent())
-                        .collect(),
-                    None => Vec::new(),
-                };
+                self.world_roots.clear();
+                self.humanoid_roots.clear();
+                self.adorn_roots.clear();
+                if let Some(ws) = ws {
+                    for i in d.dom.descendants_of(ws) {
+                        let cls = i.class.as_str();
+                        if cls == "SurfaceGui" || cls == "BillboardGui" {
+                            self.world_roots.push(i.referent());
+                        } else if cls == "Humanoid" {
+                            self.humanoid_roots.push(i.referent());
+                        } else if super::adorn::is_adornment(cls) {
+                            self.adorn_roots.insert(i.referent());
+                        }
+                    }
+                }
+                if let Some(cg) = cg {
+                    for i in d.dom.descendants_of(cg) {
+                        if super::adorn::is_adornment(&i.class) {
+                            self.adorn_roots.insert(i.referent());
+                        }
+                    }
+                }
                 self.world_roots_set = self.world_roots.iter().copied().collect();
-                self.humanoid_roots = match ws {
-                    Some(ws) => d
-                        .dom
-                        .descendants_of(ws)
-                        .filter(|i| i.class == "Humanoid")
-                        .map(|i| i.referent())
-                        .collect(),
-                    None => Vec::new(),
-                };
                 self.humanoid_roots_set = self.humanoid_roots.iter().copied().collect();
-                self.adorn_roots = ws
-                    .into_iter()
-                    .chain(cg)
-                    .flat_map(|top| {
-                        d.dom
-                            .descendants_of(top)
-                            .filter(|i| super::adorn::is_adornment(&i.class))
-                            .map(|i| i.referent())
-                    })
-                    .collect();
                 self.root_boxes.clear();
                 self.layout.clear();
                 self.layout_from.clear();
@@ -1119,6 +1113,7 @@ impl Gui {
             self.cache.clear();
             self.clear_billboard_canvases();
             self.text_fit.clear_galleys();
+            self.no_cache = Some("atlas reset");
             self.cache_with.atlas = cur_atlas;
             self.cache_with.fill = cur_fill;
             self.cache_with.atlas_gen = cur_gen;
@@ -1444,14 +1439,15 @@ impl Gui {
                 }
             }
         }
-        // Path2D control points and SortOrder.Custom orders mutate GuiShare outside the DOM.
-        let (p2d_rev, cs_rev) = {
+        // Path2D control points, SortOrder.Custom orders, and StyleSheet overrides mutate GuiShare outside the DOM.
+        let (p2d_rev, cs_rev, st_rev) = {
             let sh = super::share();
-            (sh.path2d_rev, sh.custom_sorts_rev)
+            (sh.path2d_rev, sh.custom_sorts_rev, sh.styled_rev)
         };
-        if p2d_rev != self.path2d_rev || cs_rev != self.custom_sorts_rev {
+        if p2d_rev != self.path2d_rev || cs_rev != self.custom_sorts_rev || st_rev != self.styled_rev {
             self.path2d_rev = p2d_rev;
             self.custom_sorts_rev = cs_rev;
+            self.styled_rev = st_rev;
             self.cache.clear();
             self.memo.clear();
             self.clear_billboard_canvases();
@@ -1467,6 +1463,7 @@ impl Gui {
 
     /// Draws every GUI in view and remembers what can be clicked.
     pub fn draw(&mut self, ctx: &egui::Context, painter: &egui::Painter, mut inp: DrawIn<'_>) {
+        let _styled = super::enter_styled(inp.doc.id);
         self.vf_live.clear();
         self.hits.clear();
         for b in self.world_batches.drain(..) {
@@ -2412,6 +2409,9 @@ impl Gui {
                             }
                             if it.clip != Rect::EVERYTHING {
                                 mesh = clip_mesh(mesh, it.clip);
+                            }
+                            if let Some(planes) = &it.rot_clips {
+                                mesh = clip_mesh_planes(mesh, planes);
                             }
                             Some((b, Arc::new(mesh)))
                         });
@@ -3787,6 +3787,8 @@ impl Gui {
                             self.events.push(up);
                             if b == 1 {
                                 self.events.push(GuiEvent::Fire(pr, "Activated", vec![input.clone(), GuiArg::Num(0.0)]));
+                            } else {
+                                self.events.push(GuiEvent::Fire(pr, "SecondaryActivated", vec![input.clone()]));
                             }
                             self.last_click = Some(pr);
                         } else if release_on_pressed && !block_click {
@@ -3805,6 +3807,10 @@ impl Gui {
                                     "Activated",
                                     vec![input.clone(), GuiArg::Num(1.0)],
                                 ));
+                            } else {
+                                // GuiButton.SecondaryActivated: a right-click press-and-release
+                                // on the button; its argument is the release's InputObject.
+                                self.events.push(GuiEvent::Fire(pr, "SecondaryActivated", vec![input.clone()]));
                             }
                             self.last_click = Some(pr);
                         }

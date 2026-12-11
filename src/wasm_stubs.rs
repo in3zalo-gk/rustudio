@@ -289,7 +289,7 @@ pub mod cloud_ui {
         pub last_terrain_flush: Option<Instant>,
     }
 
-    pub(crate) const MAX_AUTO_RECONNECT_ATTEMPTS: u8 = 3;
+    pub(crate) const MAX_AUTO_RECONNECT_ATTEMPTS: u8 = 5;
 
     pub(crate) struct LiveReconnect {
         pub universe: u64,
@@ -676,9 +676,11 @@ fn page_is_hidden_web() -> bool {
 
 fn auto_reconnect_backoff(attempt: u8) -> rustudio_core::time::Duration {
     let ms = match attempt {
-        0 => 1500,
-        1 => 4000,
-        _ => 8000,
+        0 => 1_000,
+        1 => 2_000,
+        2 => 4_000,
+        3 => 8_000,
+        _ => 16_000,
     };
     rustudio_core::time::Duration::from_millis(ms)
 }
@@ -906,7 +908,8 @@ impl Editor {
 
     pub fn open_roblox_destination(&mut self, vt: rustudio_account::VersionType) {
         if let Err(error) = self.check_cloud_submission() {
-            self.warn(error);
+            self.warn(error.clone());
+            self.cloud.save_error = Some(error);
             return;
         }
         self.cloud.upload_mode = Some((self.game.doc.id, vt));
@@ -975,7 +978,8 @@ impl Editor {
 
     pub fn save_cloud(&mut self, vt: rustudio_account::VersionType, overwrite: bool) {
         if let Err(error) = self.save_linked_cloud(vt, overwrite, false) {
-            self.warn(error);
+            self.warn(error.clone());
+            self.cloud.save_error = Some(error);
         }
     }
 
@@ -1026,8 +1030,12 @@ impl Editor {
             if from_dialog {
                 self.cloud.upload_result = None;
             }
-            if vt == rustudio_account::VersionType::Published && !from_dialog {
-                self.cloud.toasts.show_publishing(&live_place_name);
+            if !from_dialog {
+                if vt == rustudio_account::VersionType::Published {
+                    self.cloud.toasts.show_publishing(&live_place_name);
+                } else {
+                    self.cloud.toasts.show_saving(&live_place_name);
+                }
             }
             self.system(if vt == rustudio_account::VersionType::Published {
                 "Sent message to server to publish."
@@ -1111,8 +1119,12 @@ impl Editor {
         if from_dialog {
             self.cloud.upload_result = None;
         }
-        if vt == rustudio_account::VersionType::Published && !from_dialog {
-            self.cloud.toasts.show_publishing(&toast_place_name);
+        if !from_dialog {
+            if vt == rustudio_account::VersionType::Published {
+                self.cloud.toasts.show_publishing(&toast_place_name);
+            } else {
+                self.cloud.toasts.show_saving(&toast_place_name);
+            }
         }
         self.system("Saving to Roblox...");
         self.game.sync_camera_to_doc();
@@ -1163,6 +1175,8 @@ impl Editor {
                 ));
                 if job.vt == VersionType::Published {
                     self.cloud.toasts.show_published(&place_name, job.universe);
+                } else {
+                    self.cloud.toasts.show_saved(&place_name);
                 }
                 if current {
                     if job.relink && self.live_team_create_ids().is_none() {
@@ -1185,9 +1199,7 @@ impl Editor {
                 }
             }
             Ok(SaveOutcome::Conflict { opened, server }) => {
-                if job.vt == VersionType::Published {
-                    self.cloud.toasts.clear_publishing();
-                }
+                self.cloud.toasts.clear_publishing();
                 let error = format!(
                     "Roblox has a newer version of place {} (opened {opened}, server {server})",
                     job.place
@@ -1206,9 +1218,7 @@ impl Editor {
                 }
             }
             Err(error) => {
-                if job.vt == VersionType::Published {
-                    self.cloud.toasts.clear_publishing();
-                }
+                self.cloud.toasts.clear_publishing();
                 self.system(format_cloud_save_failed(job.vt, &place_name));
                 if job.vt == VersionType::Published {
                     self.error(format!("Error while publishing: {error}"));
@@ -1239,9 +1249,7 @@ impl Editor {
                 .to_string();
             self.system(format_cloud_save_failed(save.vt, &place_name));
             self.error(reason.clone());
-            if save.vt == rustudio_account::VersionType::Published {
-                self.cloud.toasts.clear_publishing();
-            }
+            self.cloud.toasts.clear_publishing();
             if save.from_dialog && self.cloud_upload_mode().is_some() {
                 self.cloud.upload_result = Some(Err(reason));
             } else {
@@ -2142,6 +2150,8 @@ impl Editor {
                                                 }
                                             });
                                         }
+                                    } else {
+                                        self.cloud.toasts.show_saved(&place_name);
                                     }
                                     if save.from_dialog && self.cloud_upload_mode().is_some() {
                                         self.cloud.upload_result = Some(Ok(version));
@@ -2595,6 +2605,7 @@ impl Editor {
 
         if changed {
             Self::sync_live_peers_from_dom(&self.game.doc.dom, &mut live);
+            let place_rev_before = self.game.doc.place_revision;
             if live_rebuild || live_marks.len() > rustudio_core::mech::JOURNAL_READER_LAG / 2 {
                 self.game.doc.mark_all();
             } else {
@@ -2605,6 +2616,7 @@ impl Editor {
                     }
                 }
             }
+            self.game.doc.place_revision = place_rev_before;
             self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate);
             if !was_dirty {
                 self.game.doc.mark_saved_at(self.game.doc.revision);
@@ -5341,6 +5353,10 @@ impl Editor {
         };
         play(&mut self.game, &mut host);
         self.flush_output_changes();
+    }
+
+    pub fn poll_play_start(&mut self) -> bool {
+        false
     }
 
     pub fn start_play(&mut self, mode: rustudio_engine::runtime::RunMode) {

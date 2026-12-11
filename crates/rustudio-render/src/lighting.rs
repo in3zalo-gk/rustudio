@@ -77,6 +77,16 @@ pub fn tone_curve_on(d: &Document) -> bool {
     saved_technology(d).is_some_and(|t| !mech::TECHNOLOGY_NO_TONE_CURVE.contains(&t))
 }
 
+/// A Realistic light's linearised colour before Brightness: `Color^2.2` on the
+/// float channels directly (no rounding to u8, and negative channels clamped to 0).
+fn light_unit_color(v: Option<Variant>) -> Vec3 {
+    let c = match v {
+        Some(Variant::Color3(c)) => Vec3::new(c.r, c.g, c.b),
+        v => Vec3::from_array(color_of(v).unwrap_or([255, 255, 255]).map(|x| x as f32 / 255.0)),
+    };
+    c.max(Vec3::ZERO).powf(2.2)
+}
+
 /// Studio's linearisation: a colour channel squared (gamma 2.0).
 pub fn sq(c: [u8; 3]) -> Vec3 {
     let f = |v: u8| (v as f32 / 255.0).powi(2);
@@ -814,6 +824,45 @@ fn is_light(d: &Document, r: Ref) -> bool {
 }
 
 impl LightCache {
+    /// Remaps cached light entries across a document switch (`old_ref -> new_ref`)
+    /// using the live light list collected during `Scene::rekey_and_diff`, so
+    /// `gather` keeps shadow-atlas slots and picks up newly spawned lights
+    /// with zero extra Workspace scan.
+    pub fn rekey(&mut self, d: &mut Document, old_to_new: &rustc_hash::FxHashMap<Ref, Ref>, live_lights: Vec<Ref>) {
+        if self.doc_id == 0 || old_to_new.is_empty() {
+            return;
+        }
+        let _ = d.marks_for(doc::Reader::Lights);
+        self.doc_id = d.id;
+        self.lights = live_lights;
+        self.set = self.lights.iter().copied().collect();
+        // Refresh cached light poses/properties on the first frame after switch
+        // (O(lights), ~0.05 ms) while keeping GPU shadow_slots and dependents warm.
+        self.records.clear();
+        let old_deps = std::mem::take(&mut self.dependents);
+        for (old_k, list) in old_deps {
+            if let Some(&nk) = old_to_new.get(&old_k) {
+                let mapped: Vec<Ref> = list
+                    .into_iter()
+                    .filter_map(|r| old_to_new.get(&r).copied())
+                    .filter(|r| self.set.contains(r))
+                    .collect();
+                if !mapped.is_empty() {
+                    self.dependents.insert(nk, mapped);
+                }
+            }
+        }
+        let old_slots = std::mem::take(&mut self.shadow_slots);
+        for (old_r, slot) in old_slots {
+            if let Some(&nr) = old_to_new.get(&old_r) {
+                if self.set.contains(&nr) {
+                    self.shadow_slots.insert(nr, slot);
+                }
+            }
+        }
+        self.last_light_refs.clear();
+    }
+
     fn refresh(&mut self, d: &mut Document) {
         let marks = d.marks_for(doc::Reader::Lights);
         if let doc::Marks::Some(marks) = marks {
@@ -1075,20 +1124,18 @@ fn prepare_light(d: &Document, l: Ref, soft: bool) -> Option<CachedLight> {
         return None;
     };
     let source_color = d.prop(l, "Color");
-    let rgb = color_of(source_color.clone()).unwrap_or([255, 255, 255]);
-    // Realistic (Future): Studio's light record holds Color^2.2 ×
-    // Brightness (read from its light buffer to 4 digits).
+    // Realistic (Future): light record holds Color^2.2 × Brightness on float channels.
     let unit_color = if soft {
         // Studio: round(Color * 256), saturate to a byte,
         // then square byte/255 before accumulating voxel radiance.
         let c = match source_color {
             Some(Variant::Color3(c)) => Vec3::new(c.r, c.g, c.b),
-            _ => Vec3::from_array(rgb.map(|v| v as f32 / 255.0)),
+            v => Vec3::from_array(color_of(v).unwrap_or([255, 255, 255]).map(|x| x as f32 / 255.0)),
         };
         let c = (c * 256.0).round().clamp(Vec3::ZERO, Vec3::splat(255.0)) / 255.0;
         c * c
     } else {
-        (Vec3::new(rgb[0] as f32, rgb[1] as f32, rgb[2] as f32) / 255.0).powf(2.2)
+        light_unit_color(source_color)
     };
     // Face (NormalId): Right 0, Top 1, Back 2, Left 3, Bottom 4, Front 5.
     let face = |f: u32| match f {
@@ -1954,5 +2001,24 @@ mod clock_tests {
         // The sun is below the horizon at 02:48, above it at 14:00 (latitude 60).
         assert!(sun_direction(clock_hours(None, Some(Variant::String("02:48:00".into()))), 60.0).y < 0.0);
         assert!(sun_direction(clock_hours(None, None), 60.0).y > 0.0);
+    }
+}
+
+#[cfg(test)]
+mod light_color_tests {
+    use super::*;
+
+    #[test]
+    fn light_color_stays_float() {
+        use rbx_dom_weak::types::{Color3, Color3uint8};
+        let c = light_unit_color(Some(Variant::Color3(Color3::new(0.5021, 2.0, -0.5))));
+        assert!((c.x - 0.5021f32.powf(2.2)).abs() < 1e-6, "no rounding to u8: {c}");
+        assert!((c.y - 2.0f32.powf(2.2)).abs() < 1e-4, "no clamp to 1: {c}");
+        assert_eq!(c.z, 0.0, "negative channels clamp to 0");
+        assert_eq!(
+            light_unit_color(Some(Variant::Color3uint8(Color3uint8::new(255, 0, 255)))),
+            Vec3::new(1.0, 0.0, 1.0)
+        );
+        assert_eq!(light_unit_color(None), Vec3::ONE);
     }
 }

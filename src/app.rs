@@ -283,6 +283,8 @@ pub struct Editor {
     /// selections turn to the nearest axis alignment of the target surface.
     pub align_dragged: bool,
     pub show_grid: bool,
+    /// View > Show Wireframe Rendering: renders parts and terrain as wireframes.
+    pub show_wireframe: bool,
     /// View > Show Welds (`Alt+W`): draws weld links between rigidly joined parts.
     pub show_welds: bool,
     /// View > Show Constraint Details (`Alt+D`): draws all constraints, limits,
@@ -835,6 +837,7 @@ impl RustudioApp {
             use_bounding_boxes: mech::USE_BOUNDING_BOXES_BY_DEFAULT,
             align_dragged: mech::ALIGN_DRAGGED_BY_DEFAULT,
             show_grid: false,
+            show_wireframe: false,
             show_welds: false,
             show_constraint_details: false,
             draw_constraints_on_top: true,
@@ -1494,7 +1497,9 @@ impl Editor {
         self.marquee_base.clear();
         self.ui.dock_moves.clear();
         self.ui.panel_requests.retain(|(tab, _)| !matches!(tab, Tab::Script(_)));
+        self.game.cancel_play_start();
         self.game.doc = doc;
+        rustudio_engine::bytecode_cache::prewarm_doc(&self.game.doc);
         // Keep Roblox-Place-Id in sync with the active document so opening a
         // template or new place does not retain a stale cloud place ID.
         #[cfg(not(target_arch = "wasm32"))]
@@ -3254,7 +3259,10 @@ impl Editor {
     pub fn focus_selection(&mut self) {
         self.game.scene.sync(&mut self.game.doc);
         match self.selection_bounds() {
-            Some((mn, mx)) => self.game.cam.frame((mn + mx) * 0.5, (mx - mn).length() * 0.5),
+            Some((mn, mx)) => {
+                self.game.cam.frame((mn + mx) * 0.5, (mx - mn).length() * 0.5);
+                self.game.cam.mode = rustudio_render::camera::CameraMode::Orbit;
+            }
             None => self.warn("Select a part to focus on"),
         }
     }
@@ -3993,11 +4001,13 @@ impl Editor {
                     };
                     ui.label(RichText::new(heading).strong());
                     ui.label(note);
-                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                        for item in lacking {
-                            ui.label(format!("• {item}"));
-                        }
-                    });
+                    if !lacking.is_empty() {
+                        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                            for item in lacking {
+                                ui.label(format!("• {item}"));
+                            }
+                        });
+                    }
                     ui.horizontal(|ui| {
                         if ui.button("Save As…").clicked() {
                             self.save_as();
@@ -5587,7 +5597,18 @@ impl RustudioApp {
         Some(self.last_hidden_tick + interval)
     }
 
+    fn edit_plugins_paused_for_play(ed: &Editor) -> bool {
+        (ed.game.play.is_some() || ed.game.is_play_starting())
+            && ed.game.fixed_dt.is_none()
+            && ed.harness.plugins_started
+            && ed.harness.selftest.is_none()
+            && !ed.plugins.has_pending_commands()
+    }
+
     pub fn tick_plugins_between_frames(&mut self, now: Instant) -> Option<Instant> {
+        if Self::edit_plugins_paused_for_play(&self.ed) {
+            return None;
+        }
         let active_audio = self.ed.game.play.is_none() && self.ed.game.edit_audio.has_active();
         if self.ed.place_loading() || (!self.ed.plugins.needs_idle_tick() && !active_audio) {
             return None;
@@ -5622,7 +5643,7 @@ impl RustudioApp {
     }
 
     fn schedule_plugin_repaint(ed: &Editor, ctx: &egui::Context) {
-        if !ed.place_loading() && ed.plugins.needs_idle_tick() {
+        if !ed.place_loading() && !Self::edit_plugins_paused_for_play(ed) && ed.plugins.needs_idle_tick() {
             // Frame-driven work (RunService, timers, and yielding services
             // such as HTTP) still needs a tick. Cap the idle gap at 100 ms
             // without keeping the renderer at its normal refresh rate.
@@ -5856,6 +5877,10 @@ impl RustudioApp {
         ed.game.poll_assets();
         ed.flush_output_changes();
         self.watchdog.stage("asset polling", "Play tick: scripts/physics");
+        let play_starting = ed.poll_play_start();
+        if play_starting {
+            ctx.request_repaint();
+        }
         if ed.game.play.is_some() && !rustudio_core::profiler::pixel_inspect::freeze_frame() {
             let step = ed.game.play_step(dt);
             if ed.game.fixed_dt.is_some() && ed.harness.run.play_started.is_some() {
@@ -5866,7 +5891,13 @@ impl RustudioApp {
         }
         self.watchdog.stage("Play tick", "plugins");
         if ctx.input(|i| i.viewport().visible() != Some(false)) {
-            if !std::mem::take(&mut self.plugins_ticked_between_frames) {
+            // While interactive Play starts or runs, pause periodic Edit-mode
+            // plugin ticking on the hidden saved edit DataModel so heavy
+            // user plugins (Eclipse Animator, Moon Animator, etc.) never stall
+            // Play frames on the UI thread; Edit plugins resume immediately on
+            // Stop or whenever an Edit plugin command/trigger is pending.
+            let play_paused = Self::edit_plugins_paused_for_play(ed);
+            if !std::mem::take(&mut self.plugins_ticked_between_frames) && !play_paused {
                 Self::tick_plugins(ed, &mut self.last_plugin_tick, now);
                 ed.edit_audio_tick();
             }
@@ -6757,6 +6788,29 @@ impl RustudioApp {
         #[cfg(not(target_arch = "wasm32"))]
         ed.export_jobs.modal(&ctx, rustudio_core::rustudio_settings::mobile_ui());
         finish_mobile_ime_and_clipboard(&ctx);
+        if ed.game.is_play_starting() {
+            let screen = ctx.content_rect();
+            let top = screen.top() + if rustudio_core::rustudio_settings::mobile_ui() { 54.0 } else { 44.0 };
+            egui::Area::new(egui::Id::new("play_starting_pill"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top))
+                .show(&ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(theme::panel_dark().gamma_multiply(0.94))
+                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                        .corner_radius(egui::CornerRadius::same(16))
+                        .inner_margin(egui::Margin::symmetric(14, 7))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(egui::RichText::new("Starting Play…").strong());
+                                if ui.small_button("Cancel").clicked() {
+                                    ed.game.cancel_play_start();
+                                }
+                            });
+                        });
+                });
+        }
         crate::christmas::paint_overlay(&ctx);
         ed.harness_tick(&ctx);
         #[cfg(unix)]
@@ -6827,6 +6881,7 @@ impl RustudioApp {
             ctx.request_repaint_after(std::time::Duration::from_secs_f32(1.0 / rustudio_core::mech::APP_THROTTLE_FPS));
         } else if ed.drag.is_some()
             || ed.game.play.is_some()
+            || ed.game.is_play_starting()
             || (ed.game.play.is_none() && ed.game.edit_audio.has_active())
             || ed.game.assets.busy()
             || ed.game.textures.decoding()

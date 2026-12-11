@@ -467,6 +467,9 @@ pub struct Frame<'a> {
     pub clouds: Option<crate::clouds::CloudsLook>,
     /// The scene environment probe's work this frame (env_probe.rs).
     pub probe: Option<env_probe_gpu::ProbeFrame>,
+    /// Studio's View > Show Wireframe Rendering: draws parts and terrain as
+    /// cross-platform `LineList` wireframes over the sky.
+    pub wireframe: bool,
 }
 
 /// Studs per side of the cells static parts are grouped into.
@@ -501,6 +504,35 @@ fn pass_of(p: &PartDraw) -> Option<Pass> {
     } else {
         None
     }
+}
+
+/// Semi-transparent parts that still cast a sun shadow, as runs of the
+/// instance buffer (`blended` starts at `base`): parts with alpha at least
+/// `SHADOW_CASTER_MIN_ALPHA` (`Transparency <= 0.748`) cast in full. Plain
+/// parts go to the depth-only caster; `SurfaceAppearance` Transparency parts
+/// go to the alpha-tested caster. Decals and `ForceField` never cast.
+fn blend_casters(
+    blended: &[(f32, (usize, usize), InstanceRaw)],
+    base: u32,
+) -> (Vec<((usize, usize), u32, u32)>, Vec<((usize, usize), u32, u32)>) {
+    let mut plain: Vec<((usize, usize), u32, u32)> = Vec::new();
+    let mut cutout: Vec<((usize, usize), u32, u32)> = Vec::new();
+    for (i, (_, key, raw)) in blended.iter().enumerate() {
+        let force_field = (raw.extra[0] as u32 & 7) == 6;
+        if raw.extra[3] == DECAL_TEX_MODE
+            || force_field
+            || raw.color[3] < rustudio_core::mech::SHADOW_CASTER_MIN_ALPHA
+        {
+            continue;
+        }
+        let at = base + i as u32;
+        let dst = if raw.extra[3] == CUTOUT_TEX_MODE { &mut cutout } else { &mut plain };
+        match dst.last_mut() {
+            Some(l) if l.0 == *key && l.2 == at => l.2 = at + 1,
+            _ => dst.push((*key, at, at + 1)),
+        }
+    }
+    (plain, cutout)
 }
 
 fn transparent_order(a_kind: f32, a_distance: f32, b_kind: f32, b_distance: f32) -> std::cmp::Ordering {
@@ -666,9 +698,32 @@ pub mod gpu_check {
                     fog: [0.0; 4],
                 }),
                 probe: None,
+                wireframe: false,
             };
             r.render(&rs, [320, 180], &frame);
             r.draw_world_gui(&rs, (0, None), &[], Some(&test_fx), None);
+            r.finish_frame(&rs);
+        }
+        // Verify cross-platform wireframe rendering pass (parts + terrain).
+        {
+            let frame = Frame {
+                globals,
+                postfx: Default::default(),
+                quality: None,
+                cull_view_proj: proj * view,
+                fov_y: 1.0,
+                lights: &test_lights,
+                shadows: false,
+                immediate_shadows: false,
+                sun_cascades: cascades,
+                lines: &[],
+                sky: true,
+                water: Default::default(),
+                clouds: None,
+                probe: None,
+                wireframe: true,
+            };
+            r.render(&rs, [320, 180], &frame);
             r.finish_frame(&rs);
         }
         // The env probe's faces and a ViewportFrame: drawn with the startup
@@ -692,6 +747,7 @@ pub mod gpu_check {
             water: Default::default(),
             clouds: None,
             probe: Some(probe),
+            wireframe: false,
         };
         r.render(&rs, [320, 180], &frame);
         r.finish_frame(&rs);
@@ -878,6 +934,7 @@ mod gpu_tests {
                 water: Default::default(),
                 clouds: None,
                 probe: None,
+                wireframe: false,
             };
             r.render(&rs, size, &frame);
             r.finish_frame(&rs);
@@ -1450,6 +1507,7 @@ mod cull_tests {
             water: Default::default(),
             clouds: None,
             probe: None,
+            wireframe: false,
         };
         r.render(rs, [320, 180], &frame);
         r.finish_frame(rs);
@@ -1536,6 +1594,7 @@ mod cull_tests {
             water: Default::default(),
             clouds: None,
             probe: None,
+            wireframe: false,
         };
         r.render(&rs, [320, 180], &frame);
         r.finish_frame(&rs);
@@ -1674,6 +1733,32 @@ mod caster_tests {
         off.extra[1] = NO_SHADOW_BIT as f32;
         assert!(!casts_same(&a, &off));
         assert!(!casts_same(&a, &HIDDEN));
+    }
+
+    #[test]
+    fn semi_transparent_parts_cast_down_to_studios_cutoff() {
+        assert_eq!(rustudio_core::mech::SHADOW_CASTER_MIN_ALPHA, 0.252);
+        let part = |alpha: f32, tex_mode: f32, kind: f32| {
+            let mut r = HIDDEN;
+            r.color[3] = alpha;
+            r.extra = [kind, 0.0, 0.0, tex_mode];
+            (10.0, (0, 0), r)
+        };
+        let blended = [
+            part(0.252, 0.0, 0.0),           // Transparency 0.748: casts
+            part(0.5, 0.0, 0.0),             // casts
+            part(0.25, 0.0, 0.0),            // Transparency 0.75: doesn't
+            part(0.9, CUTOUT_TEX_MODE, 0.0), // SurfaceAppearance Transparency: cutout caster
+            part(0.9, DECAL_TEX_MODE, 0.0),  // Decal: never casts
+            part(0.9, 0.0, 6.0),             // ForceField: never casts
+        ];
+        let (plain, cutout) = blend_casters(&blended, 100);
+        assert_eq!(plain, vec![((0, 0), 100, 102)]);
+        assert_eq!(cutout, vec![((0, 0), 103, 104)]);
+        let src = shader_source_all();
+        assert!(src.contains("const SHADOW_CASTER_MIN_ALPHA: f32 = 0.252;"));
+        assert!(src.contains("v.color.a < SHADOW_CASTER_MIN_ALPHA"));
+        assert!(src.contains("* i.alpha < SHADOW_CASTER_MIN_ALPHA"));
     }
 }
 
@@ -2884,6 +2969,59 @@ impl Mesh {
     }
 }
 
+/// Builds a deduplicated `LineList` index buffer from a `TriangleList` index
+/// slice for cross-platform wireframe rendering (WebGL2, WebGPU, and native).
+fn build_wire_indices(tri_indices: &[u32], base_shift: u32) -> Vec<u32> {
+    let tri_count = tri_indices.len() / 3;
+    let mut seen: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::with_capacity(tri_count * 2);
+    let mut out = Vec::with_capacity(tri_count * 4);
+    for tri in tri_indices.chunks_exact(3) {
+        let a = tri[0].wrapping_add(base_shift);
+        let b = tri[1].wrapping_add(base_shift);
+        let c = tri[2].wrapping_add(base_shift);
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            if u == v {
+                continue;
+            }
+            let key = if u < v { (u, v) } else { (v, u) };
+            if seen.insert(key) {
+                out.push(u);
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+/// Builds a sequential `LineList` index buffer (`0,1, 1,2, 2,0, ...`) for
+/// non-indexed `TriangleList` vertex buffers (unindexed meshes and terrain).
+fn build_seq_wire_indices(corners: u32, base_shift: u32) -> Vec<u32> {
+    let tri_count = (corners / 3) as usize;
+    let mut out = Vec::with_capacity(tri_count * 6);
+    for t in 0..tri_count {
+        let i = base_shift.wrapping_add((t as u32) * 3);
+        out.extend_from_slice(&[i, i + 1, i + 1, i + 2, i + 2, i]);
+    }
+    out
+}
+
+#[cfg(test)]
+mod wireframe_index_tests {
+    use super::*;
+
+    #[test]
+    fn wire_indices_deduplicate_shared_edges_and_apply_base_shift() {
+        // Two triangles forming a quad sharing diagonal (0, 2).
+        let quad = [0u32, 1, 2, 2, 3, 0];
+        let edges = build_wire_indices(&quad, 10);
+        // 5 unique edges = 10 indices, all shifted by +10.
+        assert_eq!(edges.len(), 10);
+        assert!(edges.iter().all(|&i| (10..=13).contains(&i)));
+        let seq = build_seq_wire_indices(6, 4);
+        assert_eq!(seq, vec![4, 5, 5, 6, 6, 4, 7, 8, 8, 9, 9, 7]);
+    }
+}
+
 struct Target {
     samples: u32,
     size: [u32; 2],
@@ -2992,6 +3130,8 @@ struct ViewportPipelines {
     linear_transparent: std::sync::OnceLock<wgpu::RenderPipeline>,
     linear_transparent_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
     linear_decal_color: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
+    part_wireframe: std::sync::OnceLock<wgpu::RenderPipeline>,
+    terrain_wireframe: std::sync::OnceLock<wgpu::RenderPipeline>,
 }
 
 // Some OpenGL drivers lack the color-buffer-float extension that wgpu
@@ -3310,6 +3450,8 @@ impl ViewportPipelines {
             linear_transparent: std::sync::OnceLock::new(),
             linear_transparent_culled: std::sync::OnceLock::new(),
             linear_decal_color: std::array::from_fn(|_| std::sync::OnceLock::new()),
+            part_wireframe: std::sync::OnceLock::new(),
+            terrain_wireframe: std::sync::OnceLock::new(),
         }
     }
 
@@ -3770,6 +3912,66 @@ impl ViewportPipelines {
 
     fn grass_low(&self, device: &wgpu::Device) -> Option<&wgpu::RenderPipeline> {
         self.grass_low.as_ref().map(|slot| slot.get_or_init(|| self.build_grass_pipeline(device, &[("TERRAIN_LOW", 1.0)])))
+    }
+
+    fn part_wireframe(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.part_wireframe.get_or_init(|| {
+            let buffers = part_vertex_buffers();
+            self.make(
+                device,
+                "parts-wireframe",
+                "vs_part_wireframe",
+                "fs_wireframe",
+                &buffers,
+                wgpu::PrimitiveTopology::LineList,
+                None,
+                true,
+                wgpu::CompareFunction::GreaterEqual,
+                Some(wgpu::BlendState::ALPHA_BLENDING),
+            )
+        })
+    }
+
+    fn terrain_wireframe(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.terrain_wireframe.get_or_init(|| {
+            crate::with_shader_stack(|| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("terrain-wireframe"),
+                    layout: Some(&self.terrain_layout),
+                    vertex: wgpu::VertexState {
+                        module: &self.shader,
+                        entry_point: Some("vs_terrain_wireframe"),
+                        compilation_options: Default::default(),
+                        buffers: &[Some(terrain_vertex_layout())],
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::LineList,
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: self.ms(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.shader,
+                        entry_point: Some("fs_wireframe"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: SCENE_FORMAT,
+                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: crate::pipeline_cache::current(),
+                })
+            })
+        })
     }
 
     fn ssao_down(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
@@ -4247,7 +4449,10 @@ pub struct Renderer {
     /// frame's listing (written only when it changes).
     light_cells_buf: wgpu::Buffer,
     light_cells: Vec<u32>,
+    light_cells_prev: Vec<u32>,
+    light_cells_key: Option<([i32; 3], [i32; 3], usize, u64)>,
     /// The depth map the sun's cascades are drawn into, one at a time.
+    shadow_tex: wgpu::Texture,
     shadow_view: wgpu::TextureView,
     /// The sun's shadow cascades: the atlas the shaders read (sun_shadow.rs).
     sun: crate::sun_shadow::SunShadows,
@@ -4322,6 +4527,13 @@ pub struct Renderer {
     pool: MeshPool,
     /// (mesh, cull back) -> the second slot drawing it the other way.
     cull_alias: HashMap<(u32, bool, MeshFidelity), u32>,
+    /// Lazily built `LineList` triangle-edge index buffers for View > Show
+    /// Wireframe Rendering, keyed by `(bind_key, first_index, base_vertex,
+    /// corners_start, corners_end)`. Cleared when wireframe mode is off.
+    wire_indices: HashMap<(u64, u32, u32, u32, u32), (wgpu::Buffer, u32)>,
+    /// Shared sequential `LineList` index buffer (`0,1,1,2,2,0,...`) for
+    /// non-indexed meshes and terrain chunks in wireframe mode.
+    wire_seq: Option<(wgpu::Buffer, u32)>,
     tex_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     /// Texture bind groups; index 0 is plain white.
@@ -4428,6 +4640,24 @@ struct CullScratch {
     raw: Vec<InstanceRaw>,
     shadow_opaque: Vec<((usize, usize), InstanceRaw, f32)>,
     shadow_cutout: Vec<((usize, usize), InstanceRaw, f32)>,
+    /// Generation key `(items_generation, static_gen, mesh_gen, per_frame.len())`
+    /// for `per_frame_bounds`.
+    per_frame_key: (u64, u64, u64, usize),
+    /// Flat bounding-sphere cache of `per_frame` items:
+    /// `(ref, center, radius, flags)` where `flags`: bit 0 = shadow caster, bit 1 = skinned mesh.
+    per_frame_bounds: Vec<(Ref, Vec3, f32, u8)>,
+    /// Generation key `(items_generation, static_gen, mesh_gen, dyn_occluders.len())`
+    /// for `dyn_occ_boxes`.
+    dyn_occ_key: (u64, u64, u64, usize),
+    dyn_occ_boxes: Vec<crate::occlusion::OccluderBox>,
+    /// Per-cell visibility state for `r_static_cull`: 0 = culled, 1 = fully inside+visible, 2 = partial.
+    cell_cull: Vec<u8>,
+    /// Per-cell frustum visibility cache for `r_sun_encode` cascades.
+    sun_cell_vis: Vec<bool>,
+    /// Reused visible static batch ranges for the current frame.
+    static_ranges: Vec<(Pass, (usize, usize), u32, u32, usize)>,
+    /// Cache key for skipping redundant `OcclusionBuffer::build` when camera and occluders are unchanged.
+    occ_build_key: Option<([u32; 16], [u32; 3], u32, bool, (u64, u64, u64, usize))>,
 }
 
 impl Renderer {
@@ -5320,6 +5550,9 @@ impl Renderer {
             lights_buf,
             light_cells_buf,
             light_cells: Vec::new(),
+            light_cells_prev: Vec::new(),
+            light_cells_key: None,
+            shadow_tex,
             shadow_view,
             sun,
             clouds: [None, None, None],
@@ -5359,6 +5592,8 @@ impl Renderer {
             free_skin_slots: Vec::new(),
             pool: MeshPool::new(queue),
             cull_alias: HashMap::new(),
+            wire_indices: HashMap::new(),
+            wire_seq: None,
             tex_layout,
             sampler,
             textures: Vec::new(),
@@ -7764,6 +7999,9 @@ impl Renderer {
         std::mem::swap(&mut self.dyn_occluders, &mut scene.dyn_occluders);
         std::mem::swap(&mut self.st, &mut scene.st);
         std::mem::swap(&mut self.last_quiet_scan, &mut scene.last_quiet_scan);
+        self.cull_scratch.per_frame_key = (u64::MAX, u64::MAX, u64::MAX, usize::MAX);
+        self.cull_scratch.dyn_occ_key = (u64::MAX, u64::MAX, u64::MAX, usize::MAX);
+        self.cull_scratch.occ_build_key = None;
     }
 
     /// Restores the Main window's render target and 3D scene after rendering `slot`.
@@ -7781,6 +8019,9 @@ impl Renderer {
                 std::mem::swap(&mut self.dyn_occluders, &mut scene.dyn_occluders);
                 std::mem::swap(&mut self.st, &mut scene.st);
                 std::mem::swap(&mut self.last_quiet_scan, &mut scene.last_quiet_scan);
+                self.cull_scratch.per_frame_key = (u64::MAX, u64::MAX, u64::MAX, usize::MAX);
+                self.cull_scratch.dyn_occ_key = (u64::MAX, u64::MAX, u64::MAX, usize::MAX);
+                self.cull_scratch.occ_build_key = None;
             }
         }
     }
@@ -8187,56 +8428,105 @@ impl Renderer {
         let lod_k = if off.lod { 0.0 } else { lod_px / focal };
         let draw_distance = if off.distance { f32::INFINITY } else { frame.quality.map_or(f32::INFINITY, |p| p.distance()) };
 
-        if !off.occlusion {
+        if !off.occlusion && !frame.wireframe {
             let _occ_scope = rustudio_core::bench::scope("r_occlusion");
-            let mut dyn_occluders: Vec<crate::occlusion::OccluderBox> = Vec::new();
-            for r in &self.dyn_occluders {
-                let Some(item) = self.items.get(r) else { continue };
-                for d in &item.draws {
-                    if !shows(d) || pass_of(d) != Some(Pass::Opaque) || d.alpha < 0.999 {
-                        continue;
-                    }
-                    let mslot = mesh_slot(d);
-                    let Some(m) = self.meshes.get(mslot) else { continue };
-                    if m.storage || m.cull == Some(false) {
-                        continue;
-                    }
-                    let Some((olo, ohi)) = m.occluder else { continue };
-                    let raw = to_raw(d, item.bias);
-                    if !raw_is_solid_occluder(&raw) {
-                        continue;
-                    }
-                    if let Some(ob) = crate::occlusion::OccluderBox::from_part(
-                        u32::MAX,
-                        raw.r0,
-                        raw.r1,
-                        raw.r2,
-                        [raw.size[0], raw.size[1], raw.size[2]],
-                        olo,
-                        ohi,
-                    ) {
-                        dyn_occluders.push(ob);
+            let dyn_key = (self.items_generation, self.static_gen, self.mesh_gen, self.dyn_occluders.len());
+            let occ_key = (
+                vp_rel.to_cols_array().map(f32::to_bits),
+                [cam.x.to_bits(), cam.y.to_bits(), cam.z.to_bits()],
+                draw_distance.to_bits(),
+                off.frustum,
+                dyn_key,
+            );
+            if self.cull_scratch.occ_build_key != Some(occ_key) {
+                self.cull_scratch.occ_build_key = Some(occ_key);
+                if self.cull_scratch.dyn_occ_key != dyn_key {
+                    self.cull_scratch.dyn_occ_key = dyn_key;
+                    self.cull_scratch.dyn_occ_boxes.clear();
+                    for r in &self.dyn_occluders {
+                        let Some(item) = self.items.get(r) else { continue };
+                        for d in &item.draws {
+                            if !shows(d) || pass_of(d) != Some(Pass::Opaque) || d.alpha < 0.999 {
+                                continue;
+                            }
+                            let mslot = mesh_slot(d);
+                            let Some(m) = self.meshes.get(mslot) else { continue };
+                            if m.storage || m.cull == Some(false) {
+                                continue;
+                            }
+                            let Some((olo, ohi)) = m.occluder else { continue };
+                            let raw = to_raw(d, item.bias);
+                            if !raw_is_solid_occluder(&raw) {
+                                continue;
+                            }
+                            if let Some(ob) = crate::occlusion::OccluderBox::from_part(
+                                u32::MAX,
+                                raw.r0,
+                                raw.r1,
+                                raw.r2,
+                                [raw.size[0], raw.size[1], raw.size[2]],
+                                olo,
+                                ohi,
+                            ) {
+                                self.cull_scratch.dyn_occ_boxes.push(ob);
+                            }
+                        }
                     }
                 }
+                let st_raw = &self.st.raw;
+                self.occlusion.build(
+                    vp_rel,
+                    cam,
+                    &planes,
+                    draw_distance,
+                    &self.st.occluders,
+                    &self.st.occluder_cells,
+                    |slot| st_raw.get(slot as usize).is_some_and(raw_is_solid_occluder),
+                    &self.cull_scratch.dyn_occ_boxes,
+                );
             }
-            let st_raw = &self.st.raw;
-            self.occlusion.build(
-                vp_rel,
-                cam,
-                &planes,
-                draw_distance,
-                &self.st.occluders,
-                &self.st.occluder_cells,
-                |slot| st_raw.get(slot as usize).is_some_and(raw_is_solid_occluder),
-                &dyn_occluders,
-            );
         } else {
+            self.cull_scratch.occ_build_key = None;
             self.occlusion.build(vp_rel, cam, &planes, draw_distance, &[], &[], |_| false, &[]);
         }
 
         let r_scope = rustudio_core::bench::scope("r_static_cull");
         // Static batches: frustum + occlusion test per cell, then trim the smallest parts.
-        let mut static_ranges: Vec<(Pass, (usize, usize), u32, u32, usize)> = Vec::new();
+        // Pre-classify each spatial cell once so occluded or out-of-frustum
+        // cells skip all their batches in O(1), and fully-visible cells skip
+        // per-batch frustum/occlusion tests.
+        let mut cell_cull = std::mem::take(&mut self.cull_scratch.cell_cull);
+        cell_cull.clear();
+        cell_cull.reserve(self.st.cells.list.len());
+        let draw_dist_sq = draw_distance * draw_distance;
+        for cell in &self.st.cells.list {
+            let state = match cell.bounds {
+                None => 0u8,
+                Some((clo, chi)) => {
+                    if !box_visible_rel(&planes, cam, clo, chi) || box_distance(cam, clo, chi) > draw_distance {
+                        0u8
+                    } else {
+                        let occ = self.occlusion.test_aabb(clo, chi);
+                        if occ == crate::occlusion::Visibility::Occluded {
+                            0u8
+                        } else if occ == crate::occlusion::Visibility::Visible
+                            && box_inside_rel(&planes, cam, clo, chi)
+                            && (frame.quality.is_none() || {
+                                let far = (cam - clo).abs().max((cam - chi).abs());
+                                far.length_squared() <= draw_dist_sq
+                            })
+                        {
+                            1u8
+                        } else {
+                            2u8
+                        }
+                    }
+                }
+            };
+            cell_cull.push(state);
+        }
+        let mut static_ranges = std::mem::take(&mut self.cull_scratch.static_ranges);
+        static_ranges.clear();
         let mut push_range = |pass, key, start, end| {
             let lod = scene_lod(key, &self.st.raw[start as usize..end as usize]);
             match static_ranges.last_mut() {
@@ -8245,20 +8535,35 @@ impl Renderer {
             }
         };
         for b in &self.st.batches {
-            if !box_visible_rel(&planes, cam, b.lo, b.hi) {
+            let cstate = cell_cull.get(b.cell as usize).copied().unwrap_or(2);
+            if cstate == 0 {
                 stats.culled_batches += 1;
                 continue;
             }
-            let distance = box_distance(cam, b.lo, b.hi);
-            if distance > draw_distance {
-                stats.culled_batches += 1;
-                continue;
-            }
-            let occ_vis = self.occlusion.test_aabb(b.lo, b.hi);
-            if occ_vis == crate::occlusion::Visibility::Occluded {
-                stats.culled_batches += 1;
-                continue;
-            }
+            let (distance, occ_vis, straddles_frustum, straddles_dist) = if cstate == 1 {
+                (box_distance(cam, b.lo, b.hi), crate::occlusion::Visibility::Visible, false, false)
+            } else {
+                if !box_visible_rel(&planes, cam, b.lo, b.hi) {
+                    stats.culled_batches += 1;
+                    continue;
+                }
+                let distance = box_distance(cam, b.lo, b.hi);
+                if distance > draw_distance {
+                    stats.culled_batches += 1;
+                    continue;
+                }
+                let occ_vis = self.occlusion.test_aabb(b.lo, b.hi);
+                if occ_vis == crate::occlusion::Visibility::Occluded {
+                    stats.culled_batches += 1;
+                    continue;
+                }
+                let straddles_frustum = !box_inside_rel(&planes, cam, b.lo, b.hi);
+                let straddles_dist = frame.quality.is_some() && {
+                    let far = (cam - b.lo).abs().max((cam - b.hi).abs());
+                    far.length_squared() > draw_dist_sq
+                };
+                (distance, occ_vis, straddles_frustum, straddles_dist)
+            };
             let r_min = lod_k * distance;
             let radii = &self.st.radii[b.start as usize..(b.start + b.count) as usize];
             let n = radii.partition_point(|r| *r >= r_min) as u32;
@@ -8266,13 +8571,9 @@ impl Renderer {
             if n == 0 {
                 continue;
             }
-            let straddles_frustum = !box_inside_rel(&planes, cam, b.lo, b.hi);
-            let straddles_dist = frame.quality.is_some() && {
-                let far = (cam - b.lo).abs().max((cam - b.hi).abs());
-                far.length_squared() > draw_distance * draw_distance
-            };
             let tris_per_inst = self.meshes.get(b.key.0).map_or(0, |m| m.count / 3);
-            let per_inst_occ = occ_vis == crate::occlusion::Visibility::Partial && tris_per_inst >= 2000;
+            let per_inst_occ = occ_vis == crate::occlusion::Visibility::Partial
+                && (tris_per_inst >= 200 || n.saturating_mul(tris_per_inst) >= 600);
             let has_hidden = self.st.cells.list[b.cell as usize].hidden > 0;
             if straddles_frustum || straddles_dist || per_inst_occ || has_hidden {
                 let mut run_start = u32::MAX;
@@ -8314,6 +8615,7 @@ impl Renderer {
             }
             push_range(b.pass, b.key, b.start, b.start + n);
         }
+        self.cull_scratch.cell_cull = cell_cull;
 
         drop(r_scope);
         let r_scope = rustudio_core::bench::scope("r_per_frame_cull");
@@ -8397,8 +8699,55 @@ impl Renderer {
         // Terrain water's whole box is in view (its pieces may all be culled):
         // the frame still takes the water path, as with the water drawn whole.
         let mut water_seen = false;
-        for r in &self.per_frame {
-            let Some(item) = self.items.get(r) else {
+        let pf_key = (self.items_generation, self.static_gen, self.mesh_gen, self.per_frame.len());
+        if scratch.per_frame_key != pf_key {
+            scratch.per_frame_key = pf_key;
+            scratch.per_frame_bounds.clear();
+            scratch.per_frame_bounds.reserve(self.per_frame.len());
+            for &r in &self.per_frame {
+                let Some(item) = self.items.get(&r) else { continue };
+                let mut center = Vec3::ZERO;
+                let mut radius = -1.0f32;
+                let mut flags = 0u8;
+                for d in &item.draws {
+                    if !shows(d) {
+                        continue;
+                    }
+                    let dr = radius_of(d);
+                    if radius < 0.0 {
+                        center = d.xf.pos;
+                        radius = dr;
+                    } else {
+                        radius = radius.max((d.xf.pos - center).length() + dr);
+                    }
+                    let pass = pass_of(d);
+                    if d.cast_shadow && matches!(pass, Some(Pass::Opaque | Pass::Cutout)) {
+                        flags |= 1;
+                        if self.meshes.get(mesh_slot(d)).is_some_and(|m| m.storage) {
+                            flags |= 2;
+                        }
+                    }
+                }
+                if radius >= 0.0 {
+                    scratch.per_frame_bounds.push((r, center, radius, flags));
+                }
+            }
+        }
+        let occ_active = self.occlusion.is_active();
+        for &(r, b_center, b_rad, b_flags) in &scratch.per_frame_bounds {
+            let in_view = sphere_visible_rel(&planes, cam, b_center, b_rad);
+            let dist = (b_center - cam).length();
+            let occluded_whole = in_view
+                && occ_active
+                && (b_flags & 2) == 0
+                && self.occlusion.is_occluded(b_center - Vec3::splat(b_rad), b_center + Vec3::splat(b_rad));
+            if !in_view || occluded_whole || dist - b_rad > draw_distance || b_rad < lod_k * (dist - b_rad).max(0.0) {
+                if (b_flags & 2) == 0 && !(any_shadow && (b_flags & 1) != 0 && casts_into(b_center, b_rad)) {
+                    stats.lod_skipped += usize::from(in_view && !occluded_whole);
+                    continue;
+                }
+            }
+            let Some(item) = self.items.get(&r) else {
                 continue;
             };
             let solid_host = item.draws.first().is_none_or(|h| {
@@ -8410,10 +8759,15 @@ impl Renderer {
                 if !shows(d) {
                     continue;
                 }
-                let in_view = sphere_visible_rel(&planes, cam, d.xf.pos, rad);
+                let in_view = !occluded_whole && sphere_visible_rel(&planes, cam, d.xf.pos, rad);
                 let dist = (d.xf.pos - cam).length();
-                if !in_view || dist - rad > draw_distance || rad < lod_k * (dist - rad).max(0.0) {
-                    stats.lod_skipped += usize::from(in_view);
+                let occluded_draw = in_view
+                    && occ_active
+                    && (b_flags & 2) == 0
+                    && d.material != 5.0
+                    && self.occlusion.is_occluded(d.xf.pos - Vec3::splat(rad), d.xf.pos + Vec3::splat(rad));
+                if !in_view || occluded_draw || dist - rad > draw_distance || rad < lod_k * (dist - rad).max(0.0) {
+                    stats.lod_skipped += usize::from(in_view && !occluded_draw);
                     let pass = pass_of(d);
                     if any_shadow && d.cast_shadow && matches!(pass, Some(Pass::Opaque | Pass::Cutout)) {
                         // (a skinned mesh's vertices can leave its box: kept)
@@ -8545,6 +8899,7 @@ impl Renderer {
         base += dyn_decal.len() as u32;
         let surface_decal_runs = runs(&mut surface_decals.iter().map(|e| e.1), base);
         base += surface_decals.len() as u32;
+        let (blend_cast_runs, blend_cast_cutout_runs) = blend_casters(&blended, base);
         let glass_count = blended.iter().take_while(|e| (e.2.extra[0] as u32 & 7) == 3).count();
         let glass_end = base + glass_count as u32;
         let mut blend_runs = runs(&mut blended[..glass_count].iter().map(|e| e.1), base);
@@ -8604,14 +8959,32 @@ impl Renderer {
         // The lights per world cell around the camera (light_cells.rs).
         {
             let _cells_scope = rustudio_core::bench::scope("r_light_cells");
-            let mut cells = std::mem::take(&mut self.light_cells);
-            let before = cells.clone();
             let cam = frame.globals.cam_pos;
-            crate::light_cells::build(&frame.lights[..n_lights], [cam[0], cam[1], cam[2]], &mut cells);
-            if cells != before {
-                queue.write_buffer(&self.light_cells_buf, 0, bytemuck::cast_slice(&cells));
+            let c0 = [
+                (cam[0] / rustudio_core::mech::LIGHT_CELL_STUDS).floor() as i32,
+                (cam[1] / rustudio_core::mech::LIGHT_CELL_STUDS).floor() as i32,
+                (cam[2] / rustudio_core::mech::LIGHT_CELL_STUDS).floor() as i32,
+            ];
+            let c1 = [
+                (cam[0] / rustudio_core::mech::LIGHT_CELL_MID_STUDS).floor() as i32,
+                (cam[1] / rustudio_core::mech::LIGHT_CELL_MID_STUDS).floor() as i32,
+                (cam[2] / rustudio_core::mech::LIGHT_CELL_MID_STUDS).floor() as i32,
+            ];
+            let lights_hash = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                bytemuck::cast_slice::<LightRaw, u8>(&frame.lights[..n_lights]).hash(&mut h);
+                h.finish()
+            };
+            let key = (c0, c1, n_lights, lights_hash);
+            if self.light_cells_key != Some(key) {
+                self.light_cells_key = Some(key);
+                std::mem::swap(&mut self.light_cells, &mut self.light_cells_prev);
+                crate::light_cells::build(&frame.lights[..n_lights], [cam[0], cam[1], cam[2]], &mut self.light_cells);
+                if self.light_cells != self.light_cells_prev {
+                    queue.write_buffer(&self.light_cells_buf, 0, bytemuck::cast_slice(&self.light_cells));
+                }
             }
-            self.light_cells = cells;
         }
 
         // The sun's shadow cascades (sun_shadow.rs): which to redraw.
@@ -8628,7 +9001,12 @@ impl Renderer {
             self.sun.plan(
                 &frame.sun_cascades,
                 scene_gen,
-                !opaque_runs.is_empty() || !cutout_runs.is_empty() || !shadow_opaque.is_empty() || !shadow_cutout.is_empty(),
+                !opaque_runs.is_empty()
+                    || !cutout_runs.is_empty()
+                    || !shadow_opaque.is_empty()
+                    || !shadow_cutout.is_empty()
+                    || !blend_cast_runs.is_empty()
+                    || !blend_cast_cutout_runs.is_empty(),
             )
         } else {
             if !preserve_shadow_cache {
@@ -8702,6 +9080,84 @@ impl Renderer {
         } else {
             None
         };
+
+        if frame.wireframe {
+            let mut max_seq_corners = 0u32;
+            let mut ensure_mesh_wire = |mesh_idx: usize, lod: usize| {
+                let Some(mesh) = self.meshes.get(mesh_idx) else {
+                    return;
+                };
+                let corners = mesh.lod_corners(lod);
+                if corners.is_empty() || mesh.vbuf.size() == 0 {
+                    return;
+                }
+                let base_shift = if cfg!(target_arch = "wasm32") { mesh.base_vertex } else { 0 };
+                if let Some(remap) = &mesh.remap {
+                    let key = (mesh.bind_key, mesh.first_index, mesh.base_vertex, corners.start, corners.end);
+                    self.wire_indices.entry(key).or_insert_with(|| {
+                        let start = (corners.start as usize).min(remap.len());
+                        let end = (corners.end as usize).min(remap.len());
+                        let idx = build_wire_indices(&remap[start..end], base_shift);
+                        let count = idx.len() as u32;
+                        let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("wireframe mesh indices"),
+                            contents: bytemuck::cast_slice(&idx),
+                            usage: wgpu::BufferUsages::INDEX,
+                        });
+                        (buf, count)
+                    });
+                } else if cfg!(target_arch = "wasm32") && (mesh.base_vertex != 0 || corners.start != 0) {
+                    let key = (mesh.bind_key, mesh.first_index, mesh.base_vertex, corners.start, corners.end);
+                    self.wire_indices.entry(key).or_insert_with(|| {
+                        let idx = build_seq_wire_indices(corners.end - corners.start, mesh.base_vertex + corners.start);
+                        let count = idx.len() as u32;
+                        let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("wireframe mesh seq indices"),
+                            contents: bytemuck::cast_slice(&idx),
+                            usage: wgpu::BufferUsages::INDEX,
+                        });
+                        (buf, count)
+                    });
+                } else {
+                    max_seq_corners = max_seq_corners.max(corners.end - corners.start);
+                }
+            };
+            for r in static_ranges.iter().filter(|r| matches!(r.0, Pass::Opaque | Pass::Cutout)) {
+                ensure_mesh_wire(r.1 .0, r.4);
+            }
+            for r in opaque_runs.iter().chain(cutout_runs.iter()).chain(water_runs.iter()) {
+                let lod = scene_lod(r.0, &raw[r.1 as usize..r.2 as usize]);
+                ensure_mesh_wire(r.0 .0, lod);
+            }
+            for r in &blend_runs {
+                if raw[r.1 as usize].extra[3] == DECAL_TEX_MODE {
+                    continue;
+                }
+                let lod = scene_lod(r.0, &raw[r.1 as usize..r.2 as usize]);
+                ensure_mesh_wire(r.0 .0, lod);
+            }
+            for c in self.terrain_chunks.values().chain(self.terrain_lod_chunks.values()) {
+                max_seq_corners = max_seq_corners.max(c.count);
+            }
+            for c in self.terrain_water_chunks.values().chain(self.terrain_lod_water.values()) {
+                max_seq_corners = max_seq_corners.max(c.count);
+            }
+            let max_tris_bytes = device.limits().max_buffer_size / (6 * 4);
+            let clamped_corners = max_seq_corners.min((max_tris_bytes.min(u32::MAX as u64 / 6) as u32) * 3);
+            let need_grow = self.wire_seq.as_ref().is_none_or(|(_, cap)| *cap < clamped_corners);
+            if clamped_corners >= 3 && need_grow {
+                let idx = build_seq_wire_indices(clamped_corners, 0);
+                let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("wireframe seq indices"),
+                    contents: bytemuck::cast_slice(&idx),
+                    usage: wgpu::BufferUsages::INDEX,
+                });
+                self.wire_seq = Some((buf, clamped_corners));
+            }
+        } else if !self.wire_indices.is_empty() || self.wire_seq.is_some() {
+            self.wire_indices.clear();
+            self.wire_seq = None;
+        }
 
         let target = self.target.as_ref()?;
         let normal_viewport = self.pipelines[sample_slot(samples)].as_ref()?;
@@ -8795,7 +9251,13 @@ impl Renderer {
             moving_ranges.extend(moving(&shadow_opaque, shadow_only_base));
             let mut moving_cutout_ranges = moving(&dyn_cutout, dyn_opaque.len() as u32);
             moving_cutout_ranges.extend(moving(&shadow_cutout, shadow_only_base + shadow_opaque.len() as u32));
-            stats.shadow_casters += moving_ranges.iter().chain(&moving_cutout_ranges).map(|r| (r.2 - r.1) as usize).sum::<usize>();
+            stats.shadow_casters += moving_ranges
+                .iter()
+                .chain(&moving_cutout_ranges)
+                .chain(&blend_cast_runs)
+                .chain(&blend_cast_cutout_runs)
+                .map(|r| (r.2 - r.1) as usize)
+                .sum::<usize>();
             let mut shadow_ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
             let mut shadow_cutout_ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
             // Small casters are trimmed by their distance from the camera. At
@@ -8804,8 +9266,17 @@ impl Renderer {
             // while the camera moves inside a snap step and SunCache keeps
             // them; at High and Medium the camera, as before.
             let trim_from = if ci > 0 && low_detail { cascade.centre } else { cam };
+            scratch.sun_cell_vis.clear();
+            scratch.sun_cell_vis.reserve(self.st.cells.list.len());
+            for cell in &self.st.cells.list {
+                scratch.sun_cell_vis.push(
+                    cell.bounds.is_some_and(|(lo, hi)| box_visible_rel(&sp, c_origin, lo, hi)),
+                );
+            }
             for b in self.st.batches.iter().filter(|b| b.pass == Pass::Opaque || b.pass == Pass::Cutout) {
-                if !box_visible_rel(&sp, c_origin, b.lo, b.hi) {
+                if !scratch.sun_cell_vis.get(b.cell as usize).copied().unwrap_or(true)
+                    || !box_visible_rel(&sp, c_origin, b.lo, b.hi)
+                {
                     continue;
                 }
                 let r_min = lod_k * box_distance(trim_from, b.lo, b.hi) * rustudio_core::mech::SHADOW_LOD_SCALE;
@@ -8820,16 +9291,19 @@ impl Renderer {
                     _ => dst.push((b.key, b.start, b.start + n)),
                 }
             }
-            let max_shadow = SHADOW_SIZE.min(self.caps.limits.max_texture_dimension_2d.max(1));
+            let max_shadow = self.shadow_tex.width().min(self.caps.limits.max_texture_dimension_2d.max(1));
             let side = self.sun.tile_side(cascade.tile).min(max_shadow);
-            let depth_pass = |encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, label: &str| {
+            let depth_pass = |encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, label: &str, clear: bool| {
                 let mut pass = encoder
                     .begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some(label),
                         color_attachments: &[],
                         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                             view,
-                            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                            depth_ops: Some(wgpu::Operations {
+                                load: if clear { wgpu::LoadOp::Clear(1.0) } else { wgpu::LoadOp::Load },
+                                store: wgpu::StoreOp::Store,
+                            }),
                             stencil_ops: None,
                         }),
                         timestamp_writes: None,
@@ -8970,22 +9444,24 @@ impl Renderer {
                     }
                 }
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-                for r in &moving_ranges {
+                for r in moving_ranges.iter().chain(&blend_cast_runs) {
                     cast(pass, r.0, r.1..r.2);
                 }
                 if include_skinned_static && !shadow_cutout_ranges.is_empty() {
                     pass.set_vertex_buffer(1, self.static_buf.slice(..));
                     cast_cutout_list(pass, &shadow_cutout_ranges, Some(true));
                 }
-                if !moving_cutout_ranges.is_empty() {
+                if !moving_cutout_ranges.is_empty() || !blend_cast_cutout_runs.is_empty() {
                     pass.set_vertex_buffer(1, self.instance_buf.slice(..));
                     cast_cutout_list(pass, &moving_cutout_ranges, None);
+                    cast_cutout_list(pass, &blend_cast_cutout_runs, None);
                 }
                 terrain(pass, false);
             };
             // Cascade 0 follows the camera (redrawn every frame anyway, and
             // small); 1..3 snap and hold still.
             let mut used_cache = false;
+            let mut blur_with_work = false;
             if ci > 0 && self.sun_cache.enabled() {
                 let key = {
                     use std::hash::{Hash, Hasher};
@@ -8998,33 +9474,68 @@ impl Renderer {
                     cascade.centre.to_array().map(f32::to_bits).hash(&mut h);
                     h.finish()
                 };
-                if let Some(slot) = self.sun_cache.slot(device, ci, side) {
+                if let Some(slot) = self.sun_cache.slot(device, &self.sun, ci, side) {
                     if slot.key != Some(key) {
                         slot.key = Some(key);
                         slot.planes = [sp[0], sp[1], sp[2], sp[3]];
                         rustudio_core::bench::add("sun_cache_redraw", 0.0, 1);
-                        let mut pass = depth_pass(&mut encoder, &slot.view, "sun cascade static casters");
+                        let mut pass = depth_pass(&mut encoder, &slot.view, "sun cascade static casters", true);
                         draw_static(&mut pass, false);
                         drop(pass);
                         crate::gpu_timing::mark(&mut encoder, "gpu: sun cache redraw");
                     }
-                    if let (Some(pipe), Some(slot)) = (self.sun_cache.pipe.as_ref(), self.sun_cache.slots[ci].as_ref()) {
-                        let mut pass = depth_pass(&mut encoder, &self.shadow_view, "sun shadow cascade");
-                        pass.set_pipeline(pipe);
-                        pass.set_bind_group(0, &slot.bg, &[]);
-                        pass.draw(0..3, 0..1);
-                        draw_moving(&mut pass, true);
+                    let has_moving_work = !moving_ranges.is_empty()
+                        || !moving_cutout_ranges.is_empty()
+                        || shadow_ranges.iter().any(|r| skinned(r.0))
+                        || shadow_cutout_ranges.iter().any(|r| skinned(r.0))
+                        || (grass_shadows && ci <= 1 && !self.terrain_grass.is_empty());
+                    if let Some(slot) = self.sun_cache.slots[ci].as_ref() {
+                        if has_moving_work {
+                            // Full-texture hardware depth-to-depth copy between exact-sized
+                            // `side x side` Depth32Float textures (WebGPU forbids partial
+                            // depth copies, and avoiding `@builtin(frag_depth)` preserves
+                            // early-Z / depth compression on desktop and mobile GPUs).
+                            encoder.copy_texture_to_texture(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &slot.tex,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &slot.work_tex,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::Extent3d {
+                                    width: slot.side,
+                                    height: slot.side,
+                                    depth_or_array_layers: 1,
+                                },
+                            );
+                            let mut pass = depth_pass(&mut encoder, &slot.work_view, "sun shadow cascade", false);
+                            draw_moving(&mut pass, true);
+                            blur_with_work = true;
+                        }
                         used_cache = true;
                     }
                 }
             }
             if !used_cache {
-                let mut pass = depth_pass(&mut encoder, &self.shadow_view, "sun shadow cascade");
+                let mut pass = depth_pass(&mut encoder, &self.shadow_view, "sun shadow cascade", true);
                 draw_static(&mut pass, true);
                 draw_moving(&mut pass, false);
             }
             crate::gpu_timing::mark(&mut encoder, if ci == 0 { "gpu: sun cascade 0 draw" } else { "gpu: sun cascade 1-3 draw" });
-            self.sun.blur(&mut encoder, cascade, ci);
+            let blur_bg = if used_cache {
+                self.sun_cache.slots[ci]
+                    .as_ref()
+                    .map(|slot| if blur_with_work { &slot.work_h_bg } else { &slot.static_h_bg })
+            } else {
+                None
+            };
+            self.sun.blur_from(&mut encoder, cascade, ci, blur_bg);
             crate::gpu_timing::mark(&mut encoder, "gpu: sun blur");
         }
         crate::gpu_timing::mark(&mut encoder, "gpu: sun shadows");
@@ -9038,7 +9549,7 @@ impl Renderer {
         // drawn over a copy of that when they change; at most a budget of
         // lights a frame, the nearest and longest waiting first.
         // (the reduced binding set and mobile memory budget have no light shadow atlas to read)
-        if !self.reduced && !self.lshadow.disabled {
+        if !frame.wireframe && !self.reduced && !self.lshadow.disabled {
             let _ls = rustudio_core::bench::scope("r_lshadow");
             let unit = rustudio_core::mech::LSHADOW_FACE;
             struct Lit<'a> {
@@ -9510,7 +10021,7 @@ impl Renderer {
         // With terrain water in view the scene is drawn in three passes:
         // the opaque scene; then (after copying its colour) the water,
         // which looks through it; then decals and see-through parts.
-        let split = water_seen || !water_runs.is_empty() || has_chunk_water || has_glass || has_neon;
+        let split = !frame.wireframe && (water_seen || !water_runs.is_empty() || has_chunk_water || has_glass || has_neon);
         let mut calls = 0usize;
         // The mesh (slot 0 vertices and indices) and texture (group 1) the
         // current pass has bound, so runs of one mesh across cells bind it
@@ -9612,14 +10123,18 @@ impl Renderer {
                         unbind();
                         pass.set_vertex_buffer(1, self.static_buf.slice(..));
                         for b in self.st.batches.iter().filter(|b| b.pass == Pass::Opaque) {
-                            if !box_visible_rel(&face_planes, centre, b.lo, b.hi) {
+                            if !box_visible_rel(&face_planes, centre, b.lo, b.hi)
+                                || box_distance(centre, b.lo, b.hi) > env_probe_gpu::FAR
+                            {
                                 continue;
                             }
                             pass.set_pipeline(if self.culls_back(b.key.0) { pv.linear_opaque(device) } else { pv.linear_opaque_two_sided(device) });
                             draw_uncounted(&mut pass, b.key, b.start..b.start + b.count, 0);
                         }
                         for b in self.st.batches.iter().filter(|b| b.pass == Pass::Cutout) {
-                            if !box_visible_rel(&face_planes, centre, b.lo, b.hi) {
+                            if !box_visible_rel(&face_planes, centre, b.lo, b.hi)
+                                || box_distance(centre, b.lo, b.hi) > env_probe_gpu::FAR
+                            {
                                 continue;
                             }
                             pass.set_pipeline(if self.culls_back(b.key.0) { pv.linear_cutout(device) } else { pv.linear_cutout_two_sided(device) });
@@ -9793,6 +10308,131 @@ impl Renderer {
                 pass.set_bind_group(3, bg, &[]);
             }
 
+            if frame.wireframe {
+                if frame.sky {
+                    pass.set_bind_group(1, self.sun_tex_bg.as_ref().unwrap_or(&self.textures[0]), &[]);
+                    pass.set_pipeline(&viewport.sky);
+                    pass.draw(0..3, 0..1);
+                    if self.sun_tex_bg.is_some() {
+                        pass.set_bind_group(1, &self.textures[0], &[]);
+                    }
+                    if let Some(c) = self.clouds[cloud_slot].as_ref().filter(|_| frame.clouds.is_some()) {
+                        let globals_bg = self.sky_globals.as_ref().map_or(&self.globals_bg, |(_, bg)| bg);
+                        c.draw_over_sky(device, &mut pass, globals_bg);
+                        pass.set_bind_group(0, &self.globals_bg, &[]);
+                        pass.set_bind_group(1, &self.textures[0], &[]);
+                        pass.set_bind_group(2, &target.glass_bg, &[]);
+                    }
+                }
+                let last_wire_vbuf = std::cell::Cell::new(u64::MAX);
+                let last_wire_ibuf: std::cell::Cell<Option<(u64, u32, u32, u32, u32)>> = std::cell::Cell::new(None);
+                const SEQ_IBUF_KEY: (u64, u32, u32, u32, u32) = (u64::MAX, 0, 0, 0, 0);
+                let draw_wire = |pass: &mut wgpu::RenderPass,
+                                 mesh_idx: usize,
+                                 instances: std::ops::Range<u32>,
+                                 lod: usize,
+                                 calls: &mut usize| {
+                    let Some(mesh) = self.meshes.get(mesh_idx) else {
+                        return;
+                    };
+                    let corners = mesh.lod_corners(lod);
+                    if corners.is_empty() || mesh.vbuf.size() == 0 {
+                        return;
+                    }
+                    let key = (mesh.bind_key, mesh.first_index, mesh.base_vertex, corners.start, corners.end);
+                    if let Some((ibuf, count)) = self.wire_indices.get(&key) {
+                        if *count == 0 {
+                            return;
+                        }
+                        if last_wire_vbuf.get() != mesh.bind_key {
+                            pass.set_vertex_buffer(0, mesh.vbuf.slice(..));
+                            last_wire_vbuf.set(mesh.bind_key);
+                        }
+                        if last_wire_ibuf.get() != Some(key) {
+                            pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                            last_wire_ibuf.set(Some(key));
+                        }
+                        let base_vertex = if cfg!(target_arch = "wasm32") { 0 } else { mesh.base_vertex as i32 };
+                        pass.draw_indexed(0..*count, base_vertex, instances);
+                        *calls += 1;
+                    } else if let Some((seq_buf, seq_cap)) = self.wire_seq.as_ref() {
+                        let tris = (corners.end - corners.start).min(*seq_cap) / 3;
+                        if tris == 0 {
+                            return;
+                        }
+                        if last_wire_vbuf.get() != mesh.bind_key {
+                            pass.set_vertex_buffer(0, mesh.vbuf.slice(..));
+                            last_wire_vbuf.set(mesh.bind_key);
+                        }
+                        if last_wire_ibuf.get() != Some(SEQ_IBUF_KEY) {
+                            pass.set_index_buffer(seq_buf.slice(..), wgpu::IndexFormat::Uint32);
+                            last_wire_ibuf.set(Some(SEQ_IBUF_KEY));
+                        }
+                        let base_vertex = if cfg!(target_arch = "wasm32") {
+                            0
+                        } else {
+                            (mesh.base_vertex + corners.start) as i32
+                        };
+                        pass.draw_indexed(0..tris * 6, base_vertex, instances);
+                        *calls += 1;
+                    }
+                };
+                pass.set_pipeline(viewport.part_wireframe(device));
+                pass.set_vertex_buffer(1, self.static_buf.slice(..));
+                for r in static_ranges.iter().filter(|r| matches!(r.0, Pass::Opaque | Pass::Cutout)) {
+                    draw_wire(&mut pass, r.1 .0, r.2..r.3, r.4, &mut calls);
+                }
+                pass.set_vertex_buffer(1, self.instance_buf.slice(..));
+                for r in opaque_runs.iter().chain(cutout_runs.iter()).chain(water_runs.iter()) {
+                    let lod = scene_lod(r.0, &raw[r.1 as usize..r.2 as usize]);
+                    draw_wire(&mut pass, r.0 .0, r.1..r.2, lod, &mut calls);
+                }
+                for r in &blend_runs {
+                    if raw[r.1 as usize].extra[3] == DECAL_TEX_MODE {
+                        continue;
+                    }
+                    let lod = scene_lod(r.0, &raw[r.1 as usize..r.2 as usize]);
+                    draw_wire(&mut pass, r.0 .0, r.1..r.2, lod, &mut calls);
+                }
+                if !visible_water_chunks.is_empty() {
+                    if let Some((seq_buf, seq_cap)) = self.wire_seq.as_ref() {
+                        pass.set_vertex_buffer(1, self.terrain_water_instance_buf.slice(..));
+                        pass.set_index_buffer(seq_buf.slice(..), wgpu::IndexFormat::Uint32);
+                        for (_, c) in &visible_water_chunks {
+                            let tris = c.count.min(*seq_cap) / 3;
+                            if tris > 0 {
+                                pass.set_vertex_buffer(0, c.vbuf.slice(..));
+                                pass.draw_indexed(0..tris * 6, 0, 0..1);
+                                calls += 1;
+                            }
+                        }
+                    }
+                }
+                if !self.terrain_chunks.is_empty() || !self.terrain_lod_chunks.is_empty() {
+                    if let Some((seq_buf, seq_cap)) = self.wire_seq.as_ref() {
+                        pass.set_bind_group(1, &self.terrain_bg, &[]);
+                        pass.set_pipeline(viewport.terrain_wireframe(device));
+                        pass.set_index_buffer(seq_buf.slice(..), wgpu::IndexFormat::Uint32);
+                        for c in self.terrain_chunks.values().chain(self.terrain_lod_chunks.values()) {
+                            if !box_visible_rel(&planes, cam, c.lo, c.hi) {
+                                continue;
+                            }
+                            if frame.quality.is_some() && box_distance(cam, c.lo, c.hi) > draw_distance {
+                                continue;
+                            }
+                            let tris = c.count.min(*seq_cap) / 3;
+                            if tris > 0 {
+                                pass.set_vertex_buffer(0, c.vbuf.slice(..));
+                                pass.draw_indexed(0..tris * 6, 0, 0..1);
+                                calls += 1;
+                            }
+                        }
+                        pass.set_bind_group(1, &self.textures[0], &[]);
+                    }
+                }
+                unbind();
+                lines(&mut pass);
+            } else {
             // Loaded meshes are two-sided unless mesh_cull_slot culls them
             // (file meshes, unless a MeshPart is DoubleSided: as Studio).
             let low_opaque = frame.quality.filter(|profile| profile.detail() < 2.0 && viewport.has_opaque_low());
@@ -10024,6 +10664,7 @@ impl Renderer {
                 see_through(&mut pass, &mut calls);
                 lines(&mut pass);
             }
+            }
         }
         crate::gpu_timing::mark(&mut encoder, "gpu: scene (opaque, terrain, blends)");
         if self.pixel_probe.is_recording() {
@@ -10153,10 +10794,12 @@ impl Renderer {
         // SSAO, then its multiply into the scene.
         // Performance > Ambient occlusion Off skips both (a full-resolution
         // pass on a weak chip).
-        if frame.quality.map_or_else(
-            || rustudio_core::rustudio_settings::performance_value("ssao") != "off",
-            |profile| profile.ssao(),
-        ) {
+        if !frame.wireframe
+            && frame.quality.map_or_else(
+                || rustudio_core::rustudio_settings::performance_value("ssao") != "off",
+                |profile| profile.ssao(),
+            )
+        {
             // Downsample depth + encoded scene to half-res RGBA8_UNORM in one MRT pass
             // (matching Studio event 358 without copying the full-res scene buffer).
             {
@@ -10231,6 +10874,7 @@ impl Renderer {
         // (`draw_world_gui`): `finish_frame` records it once, after them.
         self.post_due = true;
         self.probe.flush(queue);
+        scratch.static_ranges = static_ranges;
         self.cull_scratch = scratch;
         // Prepare ends here: the render thread finishes (encodes) these
         // passes while this thread goes on with the frame, and submits them
@@ -10297,8 +10941,7 @@ impl Renderer {
 /// Place B redrew 1.3M static caster triangles a frame, Studio's Play drew
 /// 60-68k (stats().ShadowsTriangleCount). RUSTUDIO_SHADOW_CACHE=0: off.
 struct SunCache {
-    bgl: Option<wgpu::BindGroupLayout>,
-    pipe: Option<wgpu::RenderPipeline>,
+    enabled: bool,
     slots: [Option<SunCacheSlot>; crate::sun_shadow::CASCADES],
 }
 
@@ -10306,89 +10949,52 @@ struct SunCacheSlot {
     /// The side planes of the caster box the cached depth was drawn for.
     planes: [glam::Vec4; 4],
     side: u32,
+    tex: wgpu::Texture,
     view: wgpu::TextureView,
-    bg: wgpu::BindGroup,
+    static_h_bg: wgpu::BindGroup,
+    work_tex: wgpu::Texture,
+    work_view: wgpu::TextureView,
+    work_h_bg: wgpu::BindGroup,
     key: Option<u64>,
+}
+
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+impl Drop for SunCacheSlot {
+    fn drop(&mut self) {
+        self.tex.destroy();
+        self.work_tex.destroy();
+    }
 }
 
 impl SunCache {
     fn on() -> bool {
-        if cfg!(any(target_os = "ios", target_os = "android")) {
-            return false;
-        }
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("RUSTUDIO_SHADOW_CACHE").ok().as_deref() != Some("0"))
     }
 
     fn enabled(&self) -> bool {
-        self.pipe.is_some()
+        self.enabled
+    }
+
+    fn clear(&mut self) {
+        for slot in &mut self.slots {
+            *slot = None;
+        }
     }
 
     fn new(device: &wgpu::Device) -> Self {
-        // Mobile GPUs and OpenGL/GLES backends skip the cached-depth restore
-        // pass (`@builtin(frag_depth)` breaks early-Z / TBDR depth compression
-        // and triggers validation/driver bugs on PowerVR & GLES).
-        if !Self::on() || device.adapter_info().backend == wgpu::Backend::Gl {
-            return SunCache {
-                bgl: None,
-                pipe: None,
-                slots: std::array::from_fn(|_| None),
-            };
+        let info = device.adapter_info();
+        // OpenGL/GLES and legacy PowerVR Rogue drivers do not reliably support
+        // Depth32Float texture-to-texture copies; modern Vulkan/Metal/DX12
+        // (including Android Mali/Adreno and iOS Apple GPUs) handle hardware
+        // depth copies cleanly with zero `@builtin(frag_depth)` penalty.
+        let enabled = Self::on()
+            && info.backend != wgpu::Backend::Gl
+            && !crate::gpu_caps::is_powervr_rogue_gpu(&info.name);
+        SunCache {
+            enabled,
+            slots: std::array::from_fn(|_| None),
         }
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("sun cache"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: crate::gpu_caps::depth_sample_type(device),
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            }],
-        });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("sun cache"),
-            source: wgpu::ShaderSource::Wgsl(
-                crate::gpu_caps::shader_for(device, r#"
-@group(0) @binding(0) var cached: texture_depth_2d;
-@vertex
-fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-    return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
-}
-@fragment
-fn fs(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
-    return textureLoad(cached, vec2<i32>(p.xy), 0);
-}
-"#)
-                .into(),
-            ),
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("sun cache"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
-        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("sun cache restore"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-            primitive: Default::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[] }),
-            multiview_mask: None,
-            cache: crate::pipeline_cache::current(),
-        });
-        SunCache { bgl: Some(bgl), pipe: Some(pipe), slots: std::array::from_fn(|_| None) }
     }
 
     /// Drops the cached cascades that one of these changed casters reaches.
@@ -10402,10 +11008,19 @@ fn fs(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
         }
     }
 
-    /// Cascade `ci`'s slot, at least `side` texels square.
-    fn slot(&mut self, device: &wgpu::Device, ci: usize, side: u32) -> Option<&mut SunCacheSlot> {
-        let bgl = self.bgl.as_ref()?;
-        if self.slots[ci].as_ref().is_none_or(|s| s.side < side) {
+    /// Cascade `ci`'s slot, sized to exactly `side` texels square so
+    /// full-texture `Depth32Float` copies always match source and destination.
+    fn slot(
+        &mut self,
+        device: &wgpu::Device,
+        sun: &crate::sun_shadow::SunShadows,
+        ci: usize,
+        side: u32,
+    ) -> Option<&mut SunCacheSlot> {
+        if !self.enabled {
+            return None;
+        }
+        if self.slots[ci].as_ref().is_none_or(|s| s.side != side) {
             let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
             let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -10415,15 +11030,27 @@ fn fs(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: DEPTH_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
             let view = tex.create_view(&Default::default());
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("sun cache"),
-                layout: bgl,
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
+            let work_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("sun cascade cache work"),
+                size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
             });
+            let work_view = work_tex.create_view(&Default::default());
+            let static_h_bg = sun.bind_depth(device, &view);
+            let work_h_bg = sun.bind_depth(device, &work_view);
             let val_err = crate::gpu_caps::pop_error_scope(val_scope);
             let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
             if let Some(err) = oom_err {
@@ -10434,7 +11061,17 @@ fn fs(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
                 log::warn!(target: "rustudio::gpu", "sun cascade cache allocation failed ({side}x{side}): {err}");
                 return None;
             }
-            self.slots[ci] = Some(SunCacheSlot { planes: [glam::Vec4::ZERO; 4], side, view, bg, key: None });
+            self.slots[ci] = Some(SunCacheSlot {
+                planes: [glam::Vec4::ZERO; 4],
+                side,
+                tex,
+                view,
+                static_h_bg,
+                work_tex,
+                work_view,
+                work_h_bg,
+                key: None,
+            });
         }
         self.slots[ci].as_mut()
     }
@@ -10921,20 +11558,18 @@ impl Renderer {
             }
             return;
         };
-        let same_place = item.draws.len() == draws.len()
+        let same_bounds = item.draws.len() == draws.len()
+            && item.draws.iter().zip(&draws).all(|(a, b)| near_xf(&a.xf, &b.xf) && a.size == b.size);
+        let same_place = same_bounds
             && item.draws.iter().zip(&draws).all(|(a, b)| {
-                near_xf(&a.xf, &b.xf)
-                    && a.size == b.size
-                    && pass_of(a) == pass_of(b)
-                    && draw_key(a) == draw_key(b)
-                    && shows(a) == shows(b)
+                pass_of(a) == pass_of(b) && draw_key(a) == draw_key(b) && shows(a) == shows(b)
             });
         if !same_place {
             push_caster_spheres(dynamic_caster_dirty, &item.draws);
             push_caster_spheres(dynamic_caster_dirty, &draws);
         }
         item.draws = draws;
-        update_item_slots(r, item, st, per_frame, same_place, static_ok);
+        update_item_slots(r, item, st, per_frame, same_place, same_bounds, static_ok);
         if matches!(item.state, ItemState::Static(_)) || !has_dyn_occ {
             dyn_occluders.remove(&r);
         } else {
@@ -10978,7 +11613,7 @@ impl Renderer {
             same_place &= !moved_draw;
             draw.xf = xf;
         }
-        update_item_slots(r, item, &mut self.st, &mut self.per_frame, same_place, true);
+        update_item_slots(r, item, &mut self.st, &mut self.per_frame, same_place, same_place, true);
         if !matches!(item.state, ItemState::Static(_))
             && item.draws.iter().any(|d| {
                 shows(d)
@@ -11086,6 +11721,56 @@ impl Renderer {
         }
         self.items_generation = self.items_generation.wrapping_add(1);
         true
+    }
+
+    /// Bulk-remaps surviving world items from old document `Ref`s to new
+    /// document `Ref`s (`surviving: old_ref -> new_ref`) in place, preserving
+    /// all GPU static spatial cells, instance buffers, occluders, and shadow
+    /// caches. World items not present in `surviving` are cleanly removed.
+    pub fn rekey_items(&mut self, surviving: &rustc_hash::FxHashMap<Ref, Ref>) {
+        self.items_generation = self.items_generation.wrapping_add(1);
+        let layered = &self.vf.layer_of;
+        let to_remove: Vec<Ref> = self
+            .items
+            .keys()
+            .copied()
+            .filter(|r| !layered.contains_key(r) && !surviving.contains_key(r))
+            .collect();
+        for r in to_remove {
+            self.remove_item(r);
+            for slot in crate::skin::forget_part(r) {
+                self.free_skin_slot(slot);
+            }
+        }
+        // Check if identity mapping (no keys need renaming).
+        let any_renamed = surviving.iter().any(|(o, n)| o != n);
+        if !any_renamed {
+            return;
+        }
+        let old_items = std::mem::take(&mut self.items);
+        self.items.reserve(old_items.len());
+        for (r, item) in old_items {
+            if self.vf.layer_of.contains_key(&r) {
+                self.items.insert(r, item);
+            } else if let Some(&nr) = surviving.get(&r) {
+                self.items.insert(nr, item);
+            }
+        }
+        let old_pf = std::mem::take(&mut self.per_frame);
+        self.per_frame.reserve(old_pf.len());
+        for r in old_pf {
+            if let Some(&nr) = surviving.get(&r) {
+                self.per_frame.insert(nr);
+            }
+        }
+        let old_occ = std::mem::take(&mut self.dyn_occluders);
+        self.dyn_occluders.reserve(old_occ.len());
+        for r in old_occ {
+            if let Some(&nr) = surviving.get(&r) {
+                self.dyn_occluders.insert(nr);
+            }
+        }
+        self.st.rekey_members(surviving);
     }
 
     pub fn clear_items(&mut self) {
@@ -11247,6 +11932,7 @@ impl Renderer {
 
         self.grid_uploads.clear();
         self.dynamic_caster_dirty.clear();
+        self.sun_cache.clear();
         for wg in self.world_gui.iter_mut().flatten() {
             wg.purge_mips();
         }
@@ -11306,6 +11992,7 @@ fn update_item_slots(
     st: &mut StaticLayout,
     per_frame: &mut RefSet,
     same_place: bool,
+    same_bounds: bool,
     static_ok: bool,
 ) {
     match &item.state {
@@ -11323,19 +12010,28 @@ fn update_item_slots(
                 }
             }
         }
+        // Mesh/texture/material finished loading on a stationary part: re-join
+        // its static cell as Pending rather than demoting to Dynamic for DYNAMIC_SETTLE_S.
+        ItemState::Static(_) if same_bounds && static_ok => {
+            st.hide(item);
+            st.leave(r, item);
+            item.state = ItemState::Pending;
+            st.join(r, item);
+            per_frame.insert(r);
+        }
         ItemState::Static(_) => {
             st.hide(item);
             st.leave(r, item);
             item.state = ItemState::Dynamic;
             per_frame.insert(r);
         }
-        ItemState::Pending if !same_place => {
+        ItemState::Pending if !same_bounds || !static_ok => {
             st.leave(r, item);
             item.state = ItemState::Dynamic;
         }
         _ => {}
     }
-    if !same_place {
+    if !same_bounds {
         item.moved = Instant::now();
     }
 }
@@ -11573,8 +12269,13 @@ fn shader_source_all() -> String {
         m::EVSM_NEG_EXP,
         m::EVSM_SHADOW_BIAS,
         m::EVSM_BLEED_CUT,
-        format!("const TERRAIN_CAPTURE_ID: bool = {};\nconst TERRAIN_CAPTURE_NO_AO: bool = {};\nconst DETILE_LEVELS: f32 = {:?};\nconst WANG_CELLS: f32 = {:?};\nconst MATERIAL_DIFFUSE_FADE_DEPTH: f32 = {:?};\nconst MATERIAL_LQ_DIFFUSE_CUTOFF: f32 = {:?};\n{}", std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_ID").is_some(), std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_NO_AO").is_some(), m::DETILE_LEVELS, m::WANG_CELLS, m::MATERIAL_DIFFUSE_FADE_DEPTH, m::MATERIAL_LQ_DIFFUSE_CUTOFF, format!("{grass}{}", include_str!("shader.wgsl")))
+        format!("const TERRAIN_CAPTURE_ID: bool = {};\nconst TERRAIN_CAPTURE_NO_AO: bool = {};\nconst DETILE_LEVELS: f32 = {:?};\nconst WANG_CELLS: f32 = {:?};\nconst MATERIAL_DIFFUSE_FADE_DEPTH: f32 = {:?};\nconst MATERIAL_LQ_DIFFUSE_CUTOFF: f32 = {:?};\n{}{}", std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_ID").is_some(), std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_NO_AO").is_some(), m::DETILE_LEVELS, m::WANG_CELLS, m::MATERIAL_DIFFUSE_FADE_DEPTH, m::MATERIAL_LQ_DIFFUSE_CUTOFF, shadow_consts(), format!("{grass}{}", include_str!("shader.wgsl")))
     )
+}
+
+/// Sun-shadow caster constants injected into `shader.wgsl`.
+fn shadow_consts() -> String {
+    format!("const SHADOW_CASTER_MIN_ALPHA: f32 = {:?};\n", rustudio_core::mech::SHADOW_CASTER_MIN_ALPHA)
 }
 
 fn mip_levels(w: u32, h: u32) -> u32 {
