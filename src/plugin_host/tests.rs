@@ -2523,3 +2523,98 @@ fn local_signed_rbxm_plugin_strips_hash_sign_and_loads_toolbar() {
     assert_eq!(group.buttons[0].id, "OPEN");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn plugin_get_keyframe_sequence_and_save_selected_to_roblox_preserves_clip_bytes() {
+    use rustudio_core::assets::AssetRef;
+
+    let mut src = Document::new_place();
+    let root = src.dom.root_ref();
+    let kfs_ref = src.dom.insert(
+        root,
+        InstanceBuilder::new("KeyframeSequence")
+            .with_name("Runni")
+            .with_property("Loop", Variant::Bool(true))
+            .with_child(
+                InstanceBuilder::new("Keyframe")
+                    .with_name("KF0")
+                    .with_property("Time", Variant::Float32(0.0))
+                    .with_child(
+                        InstanceBuilder::new("Pose")
+                            .with_name("Head")
+                            .with_property("Weight", Variant::Float32(1.0)),
+                    ),
+            )
+            .with_child(
+                InstanceBuilder::new("Keyframe")
+                    .with_name("KF1")
+                    .with_property("Time", Variant::Float32(0.4))
+                    .with_child(
+                        InstanceBuilder::new("Pose")
+                            .with_name("Head")
+                            .with_property("Weight", Variant::Float32(1.0)),
+                    ),
+            ),
+    );
+    let encoded = src.encode(&[kfs_ref], false).expect("encode test kfs");
+
+    const TEST_ANIM_ID: u64 = 9_876_543_210_988;
+    let cache_file = rustudio_core::assets::cache_path(AssetRef {
+        id: TEST_ANIM_ID,
+        version: None,
+    });
+    if let Some(parent) = cache_file.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&cache_file, &encoded).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(cache_file);
+
+    temp_data();
+    let mut doc = Document::new_place();
+    let mut host = PluginHost::default();
+    let code = format!(
+        r#"
+local KSP = game:GetService("KeyframeSequenceProvider")
+local Selection = game:GetService("Selection")
+local kfs = KSP:GetKeyframeSequenceAsync("rbxassetid://{TEST_ANIM_ID}")
+assert(kfs:IsA("KeyframeSequence") and #kfs:GetKeyframes() == 2, "expected 2 keyframes")
+kfs.Parent = workspace
+Selection:Set({{ kfs }})
+plugin:SaveSelectedToRoblox()
+-- Typical spoofer cleanup right after SaveSelectedToRoblox
+Selection:Set({{}})
+kfs:Destroy()
+"#
+    );
+    let id = host.load(source("AnimSpoofTest", &code)).unwrap();
+    frames(&mut host, &mut doc, 10);
+
+    let p = host.loaded().into_iter().find(|p| p.id == id).unwrap();
+    assert!(p.errors.is_empty(), "plugin errors: {:?}", p.errors);
+
+    let opened = prompts::take_new();
+    let save = opened
+        .into_iter()
+        .find_map(|(_pid, k)| match k {
+            prompts::PromptKind::SaveToRoblox { name, kind, bytes } => Some((name, kind, bytes)),
+            _ => None,
+        })
+        .expect("expected SaveToRoblox prompt");
+    assert_eq!(save.0, "Runni");
+    assert_eq!(save.1, crate::save_to_roblox::SaveAssetKind::Animation);
+    assert!(!save.2.is_empty(), "snapshotted animation bytes must be non-empty");
+
+    let decoded = Document::decode(&save.2).expect("decode snapshotted animation rbxm");
+    let root_kids = decoded.root().children();
+    assert_eq!(root_kids.len(), 1);
+    let seq = decoded.get_by_ref(root_kids[0]).unwrap();
+    assert_eq!(seq.class.as_str(), "KeyframeSequence");
+    assert_eq!(seq.name, "Runni");
+    assert_eq!(seq.children().len(), 2, "both keyframes must survive upload snapshot");
+}
