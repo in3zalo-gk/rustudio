@@ -970,8 +970,11 @@ fn part_out(v: PartIn) -> PartOut {
         vcol_a = -v.vcol.a - 1.0;
     }
     let local = v.pos * v.size.xyz;
-    var uv_out = v.uv * v.uvt.xy + select(v.uvt.zw, vec2<f32>(0.0), v.uvt.w < 0.0);
-    if (v.uvt.w < 0.0 && v.uvt.w > -2.5) {
+    var uv_out = v.uv * v.uvt.xy + v.uvt.zw;
+    // Only untextured mesh materials use negative projection tags. A
+    // Texture's negative V offset is an ordinary signed translation.
+    let projected_mesh = (u32(v.extra.x + 0.5) & 8u) != 0u && v.extra.w == 0.0 && v.uvt.w < 0.0;
+    if (projected_mesh && v.uvt.w > -2.5) {
         // CSGMDL plane IDs: Studio. Tag zero preserves UVs.
         // MeshParts without TextureID share the normal-selected stud projection below.
         // Loaded positions are centered and divided by decoded extent.
@@ -999,7 +1002,10 @@ fn part_out(v: PartIn) -> PartOut {
                 uv = vec2<f32>(select(p.x, -p.x, v.normal.y > 0.0), -p.z);
             } else if (v.normal.z < 0.0) { uv = vec2<f32>(-p.x, -p.y); }
         }
-        uv_out = uv * v.uvt.xy;
+        uv_out = uv * v.uvt.x + select(v.uvt.yz, vec2<f32>(0.0), v.uvt.w == -2.0);
+    } else if (projected_mesh) {
+        // Authored CSG coordinates use the same scale and phase as resized CSG.
+        uv_out = v.uv * v.uvt.x + v.uvt.yz;
     }
 
     let half = v.size.xyz * 0.5;

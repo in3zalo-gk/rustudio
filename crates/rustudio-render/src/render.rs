@@ -711,7 +711,8 @@ pub struct PartDraw {
     /// A texture from [`Renderer::add_texture`].
     pub texture: Option<u32>,
     pub tex_mode: TexMode,
-    /// UV scale (x, y) and offset (z, w), e.g. Texture tiling.
+    /// UV scale (x, y) and offset (z, w), e.g. Texture tiling. For a
+    /// material-mapped union, set_item packs [uniform scale, du, dv, projection].
     pub uvt: [f32; 4],
     /// Emission (linear): the texture times its emissive mask times this.
     pub emissive: [f32; 3],
@@ -1090,6 +1091,25 @@ pub mod gpu_check {
 #[cfg(test)]
 mod gpu_tests {
     use super::*;
+
+    #[test]
+    fn material_offsets_preserve_union_projection_and_scale() {
+        // Synthetic eight-byte identities exercise the same FNV bits as
+        // Studio 0.750, independent of ASLR.
+        let size = Vec3::new(4.0, 5.0, 7.0);
+        let offset = |id| crate::matpack::uv_offset(size, id, 0x123456789a0);
+        assert_eq!(offset(256), [14.0, 6.0]);
+        assert_eq!(offset(848), [14.0, 7.0]);
+        let wood = offset(512);
+        assert_eq!(wood, [-3.0535998, 4.719616]);
+        let k = 0.125;
+        for tag in [-1.0, -3.0] {
+            let mesh = [k, k, 0.0, tag];
+            assert_eq!(material_transform(mesh, true, wood), [k, wood[0], wood[1], tag]);
+            assert_eq!(material_transform(mesh, true, [0.0; 2]), [k, 0.0, 0.0, tag]);
+        }
+        assert_eq!(material_transform([k, k, 0.0, 0.0], false, wood), [k, k, wood[0], wood[1]]);
+    }
 
     #[test]
     fn primitive_parity_geometry() {
@@ -12201,6 +12221,16 @@ fn tex_mode(p: &PartDraw) -> f32 {
     }
 }
 
+// Studio 0.750: apply phase after scaling the union UV.
+// Reuse the duplicate scale slot to retain the projection tag.
+fn material_transform(uvt: [f32; 4], union: bool, [du, dv]: [f32; 2]) -> [f32; 4] {
+    if union {
+        [uvt[0], du, dv, uvt[3]]
+    } else {
+        [uvt[0], uvt[1], du, dv]
+    }
+}
+
 impl Renderer {
     /// Adds or updates one part's draws. Parts that keep changing place move
     /// to the per-frame list; colour-only changes update the static slot.
@@ -12210,7 +12240,10 @@ impl Renderer {
         // referent supplies the equivalent stable per-instance identity here.
         let mut identity: Option<u64> = None;
         for d in &mut draws {
-            if d.mat_layer >= 0 && d.custom_mesh.is_none() && d.tex_mode == TexMode::None {
+            // Union UVs are either regenerated in studs (-1) or authored (-3).
+            // MeshPart projection (-2) and explicit textures have separate UVs.
+            let union = d.custom_mesh.is_some() && matches!(d.uvt[3], -1.0 | -3.0);
+            if d.mat_layer >= 0 && (d.custom_mesh.is_none() || union) && d.tex_mode == TexMode::None {
                 // Studio returns no offset for a MaterialVariant.
                 let variant = self.materials.cpu.get(d.mat_layer as usize)
                     .is_some_and(|m| rustudio_core::texture_pack::is_variant_pack(m.pack));
@@ -12222,8 +12255,7 @@ impl Renderer {
                     });
                     crate::matpack::uv_offset(d.size, d.material_id, id)
                 };
-                d.uvt[2] = off[0];
-                d.uvt[3] = off[1];
+                d.uvt = material_transform(d.uvt, union, off);
             }
         }
         if let Some(layer) = self.vf.layer_of.get(&r).copied() {
