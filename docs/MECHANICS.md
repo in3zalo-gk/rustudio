@@ -1843,6 +1843,110 @@ recorded in score.json):
 | place_d | 45.0 | 100 | 100 | 99.9 | 75 | PASS (pixel gate off: the vote board's map cards are random; worst MAE 55.0 at the lobby) |
 | place-b-newer | 57.3 | 100 | — | 99.9 | 50 | PASS at max_mae 48 (worst 45.5, N5) |
 
+## Studio 0.750 scene depth checks
+
+These checks use Studio 0.750.0.7502041 Play.
+
+- The cloud compositor selects the regular, single-tap,
+  late-cull or combined shader. All eight Vulkan variants store **1e-7**
+  to `FragDepth`. Rustudio sets `CLOUD_COMPOSITE_DEPTH` on the fullscreen
+  triangle and tests it against the existing reversed-Z buffer without
+  overwriting scene depth. With a 0.1-stud near plane, the cutoff is
+  1,000,000 studs along the view axis. The atmospheric shell controls the
+  cloud appearance and does not set that cutoff.
+- Transparent objects sort by descending depth along the camera's
+  view direction. Emitters, beams and trails
+  use the emitter origin, endpoint midpoint and latest trail sample respectively.
+  All add `FX_SORT_BIAS` of −0.1 studs. Emitters and beams also subtract ZOffset.
+- Studio submits water and glass before the
+  transparent queue. Studio **0.750.0.7502041 Play** confirms that glass
+  and water refract the opaque floor, hide the effects behind them and
+  clip a crossing beam at the surface. Plastic instead tints the effects and
+  sorts the whole beam. Rustudio publishes water depth and extends it with
+  glass for the effect pass. Overlapping layers test against the nearest
+  refractor while sharing one opaque colour snapshot.
+- In Studio Play at quality 21, with clouds disabled, thin plates at 99,970
+  and 100,030 studs straddle the 100,000-stud distance limit. Increasing
+  their thickness from 5 to 200 studs moved the cutoff by about 100 studs.
+  Manual quality now uses the maximum profile's limit. At the boundary both
+  static and moving geometry use distance to the nearest point on the box.
+- Studio retains FogStart=1,500,000 and FogEnd=2,000,000 in the properties.
+  Its renderer clamps the end at `FOG_END_MAX` (100,000) and reserves
+  `FOG_MIN_SPAN` (0.1) between start and end. FogParams
+  uses the reciprocal span. A cloud tint and density sweep
+  confirmed the effect on the sky. Plastic and SmoothPlastic undersides
+  with CastShadow=false also receive back lighting with GlobalShadows on,
+  confirmed by varying Brightness from 2 to 0 and by DefaultUnifiedPlasticFS.3.
+- Studio accumulates wave travel as speed times frame
+  duration. Wavelength is `WATER_WAVELENGTH_SCALE` (85) × √WaterWaveSize,
+  floored at `WATER_MIN_WAVELENGTH` (0.001 studs). Phase is
+  travel times 2π divided by wavelength, modulo 2π. In Studio
+  the normal animation blends 24 intervals over `WATER_NORMAL_PERIOD`
+  (20 studs). SmoothWaterVSUnified.8 projects the three cell offsets
+  separately, using the same axis tables as terrain. SmoothWaterFSUnified.8
+  interpolates the three samples with the triangle weights. Its final
+  screen-space reflection test uses the clamped G-buffer coordinate with
+  the half-texel correction. This lets the bottom row reflect the floor
+  where the raw ray would leave the frame.
+- With wave speed zero before Play, a large flat lake reproduced the
+  central highlight positions of the 48 × 12 × 24 pool, isolating the
+  remaining shading changes to the banks. Rustudio now smooths water with
+  area-weighted face normals where a complete fan of triangles is present.
+  Open fans retain the field normal shared across streamed chunk seams.
+  This is an inference from the captures. The two images still differ
+  slightly near seams and in the sharpness of specular highlights.
+
+Run `python3 checks/scene-depth/check.py target/release/rustudio /tmp/scene-depth`
+to check both sides of a translucent panel, still and moving water, glass,
+the sky with clouds enabled and disabled, and the 100,000-stud draw limit. The GPU test
+`clouds_depth_test_matches_studio_composite` bypasses distance culling to
+probe the shader cutoff directly. The normal Play camera cannot see that far.
+
+### Studio 0.750 contact shadows and overlapping surfaces
+
+Studio Play used Soft lighting, quality 21 and a 1736 × 852 viewport.
+
+- **Ambient occlusion.** Studio can dispatch SSAO or HBAO. The latter
+  selects a normal-bias variant. With a perspective camera, Studio
+  scales the inverse vertical projection by four over the
+  AO height. The hemisphere origin therefore moves two AO texels along
+  the normal in view space. The depth used by the blur stays unchanged.
+  Six measured contact bands in `ao.luau` are within two luma levels of
+  Studio. Rustudio still reconstructs normals from depth, and does not
+  reproduce Studio's full temporal history or upsampling.
+- **Transparency.** The queues handle water, glass tint, glass and
+  ordinary transparency. The crossing plates in `layers.luau` demonstrate
+  per-sample visibility, including reversed creation order. When another
+  transparent surface may overlap a refractor, seed a separate depth
+  attachment from opaque depth. Keep opaque depth intact for AO and
+  world GUI. GL with active effects also needs an independent attachment
+  to avoid sampling its framebuffer. Refraction of the opaque background
+  still uses a single colour copy.
+- **Glass and water.** Glass probes use the sum of inverse target
+  dimensions for their UV radius and
+  cap the background depth at 500 studs. The tilted panels in
+  `glass-angle.luau` exercise this over stripes. Water preserves the
+  authored DDS mip chain and includes local light in its reflected colour.
+  The stationary pool still shows small highlight and shoreline differences.
+- **Materials.** Studio hashes the allocation address of each instance.
+  Rustudio substitutes
+  stable DOM identity, so individual grain positions differ. Union UVs
+  receive offsets after scaling. For `materials.luau` in
+  Studio Play, run the part and union creation on the server and the
+  camera and lighting setup on the client.
+- **Lighting and effects.** The positive-side grid sweep starts one
+  cell later inside a light's source chunk. `lighting.luau` pairs unobstructed spotlights with
+  blocked ones at midnight. Soft beam and trail vertices sample the
+  filtered light grid where available. Studio Play defaults for particle
+  flipbooks include blending enabled and a 1–1 fps range.
+  The centre red values in `vfx-light.luau` differ by one level on each
+  strip. Green and blue are still slightly low.
+
+From the app root, run `python3 checks/scene-depth/check_ao.py target/release/rustudio /tmp/ao`
+and `python3 checks/scene-depth/check_layers.py target/release/rustudio /tmp/layers`.
+The VFX check accepts an existing 1736 × 852 capture of `vfx-light.luau`
+as `python3 checks/scene-depth/check_vfx_light.py IMAGE.png`.
+
 ## Round 26: sky and lighting
 
 Place D (night, Atmosphere) and Place B Newer (noon, ShadowMap,
