@@ -1618,6 +1618,7 @@ pub struct WorldGuiPass {
     /// Vertex / index buffers kept from frame to frame, grown as needed
     /// (Studio's particle buffer is one 4 MB dynamic vertex buffer).
     bufs: [Option<wgpu::Buffer>; 5],
+    previous_fx: FxUploads,
     /// The glass and its lists (FxFrame::glass / glass_idx), never empty.
     glass: [Option<wgpu::Buffer>; 2],
     /// Texture bind groups by egui id and wrap: the egui texture they were
@@ -1690,6 +1691,45 @@ enum Kind {
     CurveCrazy,
     CurveModulate,
     Surface,
+}
+
+// The FX buffers persist between submits. Skip identical writes before they
+// allocate staging space or schedule a map callback. Compare the exact bytes,
+// including draw order and particle attributes. Stream large batches as usual.
+#[derive(Default)]
+struct FxUploads {
+    uniforms: Vec<u8>,
+    glass: Vec<u8>,
+    glass_idx: Vec<u8>,
+    vertices: Vec<u8>,
+    indices: Vec<u8>,
+    particles: Vec<u8>,
+}
+
+fn changed(previous: &mut Vec<u8>, bytes: &[u8], limit: usize) -> bool {
+    if bytes.is_empty() || bytes == previous.as_slice() {
+        return false;
+    }
+    previous.clear();
+    if bytes.len() <= limit && !cfg!(any(target_arch = "wasm32", target_os = "android", target_os = "ios")) {
+        previous.extend_from_slice(bytes);
+    }
+    true
+}
+
+fn ensure_fx_buf(
+    device: &wgpu::Device,
+    slot: &mut Option<wgpu::Buffer>,
+    previous: &mut Vec<u8>,
+    usage: wgpu::BufferUsages,
+    len: usize,
+) -> usize {
+    // Invalidate before any allocation attempt, even if the OOM fallback
+    // replaces a buffer with one of the same size or skips this upload.
+    if slot.as_ref().is_none_or(|b| b.size() < len as u64) {
+        previous.clear();
+    }
+    ensure_buf(device, slot, usage, len)
 }
 
 fn stage(
@@ -2361,6 +2401,7 @@ impl WorldGuiPass {
             n_lights: 0,
             storage_buffers,
             bufs: Default::default(),
+            previous_fx: Default::default(),
             glass: Default::default(),
             tex_groups: Default::default(),
             font_texture_update: None,
@@ -2934,13 +2975,14 @@ impl WorldGuiPass {
                 bytemuck::cast_slice(&uniform_glass_idx),
             )
         };
+        let prev = &mut self.previous_fx;
         let (g0_cap, g1_cap, b0_cap, b1_cap, b2_cap, b3_cap, b4_cap) = {
             let [g0, g1] = &mut self.glass;
             let [b0, b1, b2, b3, b4] = &mut self.bufs;
             let (g0_cap, g1_cap) = if self.storage_buffers {
                 (
-                    ensure_buf(device, g0, st, raw_glass.len()),
-                    ensure_buf(device, g1, st, raw_glass_idx.len()),
+                    ensure_fx_buf(device, g0, &mut prev.glass, st, raw_glass.len()),
+                    ensure_fx_buf(device, g1, &mut prev.glass_idx, st, raw_glass_idx.len()),
                 )
             } else {
                 (
@@ -2956,9 +2998,9 @@ impl WorldGuiPass {
                     ensure_buf(device, b1, i, std::mem::size_of_val(self.scratch_indices.as_slice())),
                 )
             };
-            let b2_cap = ensure_buf(device, b2, v, std::mem::size_of_val(f.strips.as_slice()));
-            let b3_cap = ensure_buf(device, b3, i, std::mem::size_of_val(f.indices.as_slice()));
-            let b4_cap = ensure_buf(device, b4, v, std::mem::size_of_val(f.particles.as_slice()));
+            let b2_cap = ensure_fx_buf(device, b2, &mut prev.vertices, v, std::mem::size_of_val(f.strips.as_slice()));
+            let b3_cap = ensure_fx_buf(device, b3, &mut prev.indices, i, std::mem::size_of_val(f.indices.as_slice()));
+            let b4_cap = ensure_fx_buf(device, b4, &mut prev.particles, v, std::mem::size_of_val(f.particles.as_slice()));
             (g0_cap, g1_cap, b0_cap, b1_cap, b2_cap, b3_cap, b4_cap)
         };
         let min_g0 = if self.storage_buffers { std::mem::size_of::<FxGlass>() } else { raw_glass.len() };
@@ -3045,14 +3087,17 @@ impl WorldGuiPass {
         let slot = usize::from(fx_any);
         {
             let _scope = rustudio_core::bench::scope("fx_tone_write");
-            stage(&mut self.staging, queue, direct_queue, &self.tone_buf[slot], encoder, bytemuck::cast_slice(&u));
+            let data = bytemuck::cast_slice(&u);
+            if !fx_any || changed(&mut prev.uniforms, data, 4096) {
+                stage(&mut self.staging, queue, direct_queue, &self.tone_buf[slot], encoder, data);
+            }
         }
         let glass_upload = rustudio_core::bench::scope("fx_glass_upload");
         // (storage bindings can't be empty)
-        if !glass_bytes.is_empty() {
+        if fx_any && changed(&mut prev.glass, glass_bytes, 4096) {
             stage(&mut self.staging, queue, direct_queue, g0, encoder, glass_bytes);
         }
-        if !glass_idx_bytes.is_empty() {
+        if fx_any && changed(&mut prev.glass_idx, glass_idx_bytes, 4096) {
             stage(&mut self.staging, queue, direct_queue, g1, encoder, glass_idx_bytes);
         }
         drop(glass_upload);
@@ -3095,9 +3140,15 @@ impl WorldGuiPass {
             fill_existing(&mut self.staging, queue, direct_queue, encoder, b0, vert_bytes);
             fill_existing(&mut self.staging, queue, direct_queue, encoder, b1, idx_bytes);
         }
-        fill_existing(&mut self.staging, queue, direct_queue, encoder, b2, strip_bytes);
-        fill_existing(&mut self.staging, queue, direct_queue, encoder, b3, strip_idx_bytes);
-        fill_existing(&mut self.staging, queue, direct_queue, encoder, b4, part_bytes);
+        if changed(&mut prev.vertices, strip_bytes, 256 << 10) {
+            fill_existing(&mut self.staging, queue, direct_queue, encoder, b2, strip_bytes);
+        }
+        if changed(&mut prev.indices, strip_idx_bytes, 32 << 10) {
+            fill_existing(&mut self.staging, queue, direct_queue, encoder, b3, strip_idx_bytes);
+        }
+        if changed(&mut prev.particles, part_bytes, 32 << 10) {
+            fill_existing(&mut self.staging, queue, direct_queue, encoder, b4, part_bytes);
+        }
         if !self.surface.pending.is_empty() {
             let _upload = rustudio_core::bench::scope("gui_surface_upload");
             rustudio_core::bench::add("count: gui_surface_new_verts", self.surface.pending.len() as f64, 1);
@@ -3364,6 +3415,19 @@ mod tests {
     use egui::epaint::{Mesh, Vertex};
     use rbx_dom_weak::types::Ref;
     use std::sync::Arc;
+
+    #[test]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    fn identical_effect_uploads_skip_only_unchanged_bytes() {
+        let mut previous = Vec::new();
+        assert!(super::changed(&mut previous, &[1, 2], 2));
+        assert!(!super::changed(&mut previous, &[1, 2], 2));
+        assert!(super::changed(&mut previous, &[2, 1], 2));
+        assert!(super::changed(&mut previous, &[2, 1, 3], 2));
+        assert!(super::changed(&mut previous, &[2, 1], 2));
+        assert!(!super::changed(&mut previous, &[], 2));
+        assert!(super::changed(&mut previous, &[2], 2));
+    }
 
     #[test]
     fn interleaved_emitters_split_only_across_transparent_instances() {
