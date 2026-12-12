@@ -288,8 +288,15 @@ fn glass_scene_at(rel: vec3<f32>, normal: vec3<f32>, alpha: f32) -> vec4<f32> {
     let edge = refracted - vec2<f32>(0.5);
     let offset = (refracted - uv) * clamp(vec2<f32>(1.0) - 4.0 * edge * edge, vec2<f32>(0.0), vec2<f32>(1.0));
     let size = vec2<f32>(textureDimensions(glass_scene));
-    let bias = offset / max(length(offset), 1e-8) / size;
-    var behind = 1e9;
+    // Studio 0.750 sets RefractionBias
+    // to the sum of the inverse dimensions. Both taps use the same UV
+    // radius, including on a non-square target.
+    let radius = 1.0 / size.x + 1.0 / size.y;
+    let bias = offset * (radius / max(length(offset), 1e-8));
+    // Studio 0.750 GlassTransparentFS reads normalized G-buffer depth
+    // scaled by 500 studs. Beyond that limit the ray stays unshifted,
+    // even against the sky (zero in our reversed-Z depth texture).
+    var behind = 500.0;
     for (var side = -1; side <= 1; side += 2) {
         let test_uv = clamp(refracted + f32(side) * bias, vec2<f32>(0.0), vec2<f32>(1.0));
         let pixel = clamp(vec2<i32>(test_uv * size), vec2<i32>(0), vec2<i32>(size) - vec2<i32>(1));
@@ -350,8 +357,6 @@ const WATER_INSIDE_MIN_UP: f32 = 0.5;
 // 110 / (110 + x^2) times a smoothstep window to 0 at Range.
 const LIGHT_FADE_START: f32 = 0.71; // Studio light record: inner = 0.71 × Range (mech::LIGHT_INNER)
 const LIGHT_FALLOFF_K: f32 = 110.0;
-
-// Glass reflection (fitted to Studio's Glass cubes, day and unlit).
 
 /// ImageProcessFXCompositionLinearFS consumes linear scene values and emits
 /// the rational curve directly. Its coefficients already map to display colour;
@@ -2006,9 +2011,11 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     let code = u32(pd.extra.x + 0.5);
     let kind = f32(code & 7u);
     let layer = i32(code >> 4u) - 1;
+    let is_glass = SPEC_SPECIAL_KINDS && kind == 3.0;
     // Modern Realistic lighting uses the HQ material variant even when
     // an old Technology property is absent (env_spec.z is legacy state).
-    let material_lq = layer >= 0 && !spec_pred(32u, g.env_spec.z > 0.5) && spec_pred(16u, g.sun_color.w > 0.5);
+    // GlassTransparentFS keeps the normal and roughness maps in Soft lighting.
+    let material_lq = layer >= 0 && !is_glass && !spec_pred(32u, g.env_spec.z > 0.5) && spec_pred(16u, g.sun_color.w > 0.5);
     // Material map coordinate and its screen gradients (taken here, in
     // uniform control flow): the mesh's UVs, or the box face in studs.
     var muv = face_studs(pd.objn, in_corner, pd.size_y, in_oblique, pd.oblique_uv) * pd.mscale.xy + pd.mscale.zw;
@@ -2135,7 +2142,9 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         }
     }
     var material_emission = vec3<f32>(0.0);
-    var glass_alpha = alpha;
+    // Treat a pending glass map as an unmarked texel. The stock glass
+    // textures carry near-zero alpha except at surface imperfections.
+    var glass_alpha = clamp(2.0 * alpha - 1.0, 0.0, 1.0);
     var glass_scene_alpha = -1.0;
     if (mode == 0u && layer >= 0) {
         // Studio's part shaders (Studio measurements "Part materials").
@@ -2235,7 +2244,14 @@ fn part_shade(in: PartOut) -> vec4<f32> {
                 let near = textureSampleGrad(mat_albedo, studs_sampler, uv, layer, dx, dy);
                 a = mix(far, near, clamp((fades.x - cutoff) * ms.x, 0.0, 1.0));
             }
-            if ((!lq && shader_type == 8u) || shader_type == 10u || shader_type == 11u) {
+            if (shader_type == 10u || shader_type == 11u) {
+                // GlassTransparentFS samples the normal at the original UV.
+                // Only the specular map switches to the far repeat.
+                if (mf.z != 1.0) {
+                    let far = textureSampleGrad(mat_surface, studs_sampler, duv * mf.z, layer, mdx * dk * mf.z, mdy * dk * mf.z);
+                    su.b = mix(far.b, su.b, clamp((fades.y - mc.z) * ms.z, 0.0, 1.0));
+                }
+            } else if (!lq && shader_type == 8u) {
                 let sn = textureSampleGrad(mat_surface, studs_sampler, duv * mf.y, layer, mdx * dk * mf.y, mdy * dk * mf.y);
                 let ss = textureSampleGrad(mat_surface, studs_sampler, duv * mf.z, layer, mdx * dk * mf.z, mdy * dk * mf.z);
                 su = vec4<f32>(mix(sn.rg, su.rg, clamp((fades.y - mc.y) * ms.y, 0.0, 1.0)), mix(ss.ba, su.ba, clamp((fades.y - mc.z) * ms.z, 0.0, 1.0)));
@@ -2278,7 +2294,14 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             let b = (wdy * mdx.x - wdx * mdy.x) / det;
             let tt = normalize(t - n * dot(n, t));
             let bb = normalize(b - n * dot(n, b));
-            n = normalize(tt * xy.x - bb * xy.y + n * z);
+            if (is_glass) {
+                // Studio flips both N and T on back faces, then constructs
+                // the bitangent from those axes, even for mirrored UVs.
+                let tangent = select(tt, -tt, dot(in_normal, -pd.rel) < 0.0);
+                n = normalize(tangent * xy.x + cross(n, tangent) * xy.y + n * z);
+            } else {
+                n = normalize(tt * xy.x - bb * xy.y + n * z);
+            }
         }
         }
     }
@@ -2391,9 +2414,10 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         let ndl = max(dot(n, l), 0.0);
         let lg = light_grid_channels(in_world, geo_n);
         let sv = lg.x;
-        let shadow = select(1.0, sun_visibility_with_voxel(in_world, in_world, lg.y) * sun_cover(), ndl > 0.0);
+        let shadow = sun_visibility_with_voxel(in_world, in_world, lg.y) * sun_cover();
         let med_env = select(vec3<f32>(0.0), env_cube(n, sv), spec_pred(32u, g.env_spec.z > 0.5));
-        let med_sun = g.sun_color.rgb * g.sun_dir.w * ndl * shadow * sun_cover();
+        let med_sun = g.sun_color.rgb * g.sun_dir.w * ndl * shadow * sun_cover()
+            + g.lamp1.rgb * clamp(-dot(n, l) * shadow, 0.0, 1.0);
         let med_out = g.outdoor.rgb * sv * sky_gain();
         var med_loc = vec3<f32>(0.0);
         c = base * (g.ambient.rgb + med_out + med_env + med_sun);
@@ -2420,16 +2444,16 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         // parts and terrain alike. Fetch skylight (.x) and coarse sun (.y) once.
         let lg = light_grid_channels(in_world, geo_n);
         let sv = lg.x;
-        let shadow = select(1.0, sun_visibility_with_voxel(in_world, in_world, lg.y) * sun_cover(), ndl > 0.0);
-        let is_glass = SPEC_SPECIAL_KINDS && kind > 2.5 && kind < 3.5;
+        let shadow = sun_visibility_with_voxel(in_world, in_world, lg.y) * sun_cover();
         // Studio's HQ part FS (DefaultUnifiedFlatOpaqueFS / TiledFS /
         // PlasticReflectionFS variant 3, Studio measurements "Environment light
-        // and AO"). s = EnvironmentSpecularScale, fading out with distance;
-        // ShadowMap / Future only (env_spec.z).
+        // and AO"). GlassTransparentVS.55 puts clip W into VARYING4.w.
+        // GlassTransparentFS.8 uses it for specular fade, including off axis.
         let v = normalize(g.cam_pos.xyz - in_world);
         let nv = max(dot(n, v), 1e-4);
-        let fade = clamp(1.0 - length(g.cam_pos.xyz - in_world) * ENV_SPEC_FADE, 0.0, 1.0);
-        let sS = select(0.0, g.sky_grad[1].w * fade, spec_pred(32u, g.env_spec.z > 0.5));
+        let spec_depth = select(length(g.cam_pos.xyz - in_world), 1.0 / in.clip.w, is_glass);
+        let fade = clamp(1.0 - spec_depth * ENV_SPEC_FADE, 0.0, 1.0);
+        let sS = select(0.0, g.sky_grad[1].w * fade, is_glass || spec_pred(32u, g.env_spec.z > 0.5));
         // DefaultUnifiedFlatOpaqueVS decodes the flat material's gloss
         // byte to perceptual roughness. SmoothPlastic's highlight matches
         // byte 36 in the controlled panel captures.
@@ -2450,7 +2474,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         var fs = vec3<f32>(0.0);
         // Q21's SmoothPlastic panels use GGX in Soft lighting even
         // when the selected shadow technique is the voxel grid.
-        if (spec_pred(32u, g.env_spec.z > 0.5) || kind == 2.0) {
+        if (spec_pred(32u, g.env_spec.z > 0.5) || kind == 2.0 || is_glass) {
             let h = normalize(v + l);
             let nh = max(dot(n, h), 0.001);
             let lh = dot(l, h);
@@ -2466,21 +2490,19 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             sun_spec = fs * dterm * ndl * shadow * g.sun_color.rgb * g.sun_dir.w * spec_cover;
         }
         let sun_light = g.sun_color.rgb * g.sun_dir.w * ndl * shadow;
-        // Lamp1 lights what faces away from Lamp0, through the same shadow
-        // term (HQ part FS: CB0[17] × (1 − metal) × clamp(−N·L × shadow)):
-        // with the sun's shadow map on, a face turned from the light is in
-        // its own object's shadow, so only without it does Lamp1 show.
-        let nl = dot(n, l);
-        // Voxel / Soft-LQ (DefaultUnifiedFlatOpaqueVS 0: VARYING5 = Lamp0 ×
-        // sat(N·L) + Lamp1 × sat(−N·L), all × the grid's sun channel).
-        let voxel_sun = spec_pred(16u, g.sun_color.w > 0.5) && !spec_pred(32u, g.env_spec.z > 0.5);
-        var back = select(0.0, -nl, nl < 0.0 && g.bloom.z < 0.5);
-        if (voxel_sun && nl < 0.0) {
-            back = -nl * select(1.0, lg.y, g.bloom.z >= 0.5) * sun_cover();
-        }
+        // Studio 0.750 DefaultUnifiedPlasticFS.3 applies visibility to
+        // the signed dot product before splitting Lamp0 and Lamp1. A
+        // back face can receive light when its Part does not cast shadows.
+        // GlassTransparentFS.8 has only a positive sun lobe in Realistic
+        // lighting. The Soft shader also uses Lamp1 on the reverse side.
+        let back = select(clamp(-dot(n, l) * shadow, 0.0, 1.0), 0.0, is_glass && !spec_pred(16u, g.sun_color.w > 0.5));
         // LQ TiledFS.0 uses AmbientColorNoIBL / SkyAmbientNoIBL and
         // geometric (vertex) normals, with no environment BRDF contribution.
-        var light = select((kd - fe * sS * kd) * env_cube(n, sv), vec3<f32>(0.0), material_lq)
+        // Studio 0.750 GlassTransparentFS.8 scales diffuse irradiance
+        // by coverage before adding ambient and direct lighting.
+        let env_diffuse = select((kd - fe * sS * kd) * env_cube(n, sv), vec3<f32>(0.0), material_lq)
+            * select(1.0, glass_alpha, is_glass);
+        var light = env_diffuse
             + g.ambient.rgb + g.outdoor.rgb * sv * sky_gain()
             + (kd - fs * sS * kd) * sun_light
             + g.lamp1.rgb * kd * back;
@@ -2512,6 +2534,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             c += env_spec_term + sun_spec;
         }
 //#if PIXEL_PROBE
+        let voxel_sun = spec_pred(16u, g.sun_color.w > 0.5) && !spec_pred(32u, g.env_spec.z > 0.5);
         pp_flags |= 1u
             | select(0u, 2u, material_lq)
             | select(0u, 4u, voxel_sun)
@@ -2525,7 +2548,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         pp_sv = sv;
         pp_outdoor = g.outdoor.rgb * sv * sky_gain();
         pp_lgy = lg.y;
-        pp_env_diff = select((kd - fe * sS * kd) * env_cube(n, sv), vec3<f32>(0.0), material_lq);
+        pp_env_diff = env_diffuse;
         pp_shadow = shadow;
         pp_env_spec = env_spec_term;
         pp_sun_diff = (kd - fs * sS * kd) * sun_light + g.lamp1.rgb * kd * back;
@@ -2534,12 +2557,13 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         pp_local_spec = local.specular;
 //#endif
         if (is_glass) {
-            // GlassFS.3: premultiplied base plus tinted outdoor reflection
-            // at grazing angles. Environment BRDF and sun are additive;
-            // Reflectance mixes the base with that same tinted reflection.
+            // GlassTransparentFS.8 uses local diffuse and outdoor sky for
+            // grazing reflection, but the indoor and outdoor cubes for
+            // the additive BRDF term. Only the latter takes cover squared.
             let a = glass_alpha;
-            let reflection = env_reflect(reflect(-v, n), rough, sv, false)
+            let reflection = mix(local.diffuse, env_reflect(reflect(-v, n), rough, 1.0, false), sv)
                 * mix(vec3<f32>(1.0), base, 0.5);
+            let env_glass = env_reflect(reflect(-v, n), rough, sv, false) * fe * sS * a * sun_cover() * sun_cover();
             let grazing = 0.8 * (1.0 - nv) * (1.0 - nv) * clamp(2.0 * alpha, 0.0, 1.0);
 //#if STANDARD_BINDINGS
             var scene = vec4<f32>(0.0);
@@ -2548,8 +2572,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             // GlassTransparentFS.8 _1111 includes alpha once here and
             // once in the scene composite below (the shader's intentional a²).
             let lit = mix(light * base * a, reflection, refl);
-            c = mix(mix(tinted, lit, a), reflection, grazing)
-                + env_reflect(reflect(-v, n), rough, sv, false) * fe * sS * a + sun_spec;
+            c = mix(mix(tinted, lit, a), reflection, grazing) + env_glass + sun_spec;
             // GlassTransparentFS.8 _1094/_1128: preserve scene alpha by
             // the ratio of tinted to untinted scene energy (linear HDR here).
             let energy = dot(tinted, vec3<f32>(1.0)) / (dot(scene.rgb, vec3<f32>(1.0)) + 0.01);
@@ -2558,7 +2581,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             alpha = 1.0;
 //#else
             let lit = mix(light * base, reflection, refl);
-            let spec = env_reflect(reflect(-v, n), rough, sv, false) * fe * sS + sun_spec;
+            let spec = env_glass + sun_spec;
             c = mix(lit, reflection, grazing) + spec;
             alpha = clamp(a + grazing * (1.0 - a), 0.0, 1.0);
 //#endif

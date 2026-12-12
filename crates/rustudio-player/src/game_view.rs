@@ -9,6 +9,13 @@ use rustudio_render::{render::{Frame, LineVertex, PartDraw, vf::Request}, scene}
 
 use crate::game::Game;
 
+// Glass has a dedicated render kind, but GlassTransparentFS still needs
+// its built-in colour alpha, normal and roughness maps. ForceField shares
+// kind 3 until instance upload and must keep its separate pulse texture.
+fn uses_part_pack(kind: f32, material_id: u32) -> bool {
+    kind < 0.5 || (kind == 3.0 && material_id == 1568)
+}
+
 impl Game {
     /// This frame's Highlight instances (highlight.rs): enabled, adorning
     /// (Adornee, else the parent) something in the Workspace; the parts
@@ -2342,7 +2349,7 @@ impl Game {
             }
             // Material texture packs (matpack.rs) on untextured parts.
             let sd_matpack = rustudio_core::bench::scope("sd_matpack");
-            if d.texture.is_none() && !d.placeholder && !sp.variant && d.material < 0.5 {
+            if d.texture.is_none() && !d.placeholder && !sp.variant && uses_part_pack(d.material, d.material_id) {
                 if let Some(e) = rustudio_render::matpack::entry(d.material_id, use2022) {
                     if e.pack == 0 && e.detail != 0 {
                         // Detail-only materials (e.g. Plastic's micro-grain normal map):
@@ -6457,6 +6464,18 @@ fn pack_surface_maps(
         }
     }
     packed
+}
+
+#[cfg(test)]
+#[test]
+fn glass_binds_coverage_maps_in_both_material_tables() {
+    assert!(uses_part_pack(3.0, 1568));
+    assert!(!uses_part_pack(3.0, 1584));
+    for modern in [false, true] {
+        let pack = rustudio_render::matpack::entry(1568, modern).unwrap().pack;
+        let constants = rustudio_render::matpack::full_consts(pack).unwrap();
+        assert_eq!(constants[0], 10.0, "expected Glass shader parameters");
+    }
 }
 
 #[cfg(test)]
