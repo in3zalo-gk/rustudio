@@ -3171,7 +3171,11 @@ impl Game {
         rect: Rect,
         mut lines: Vec<LineVertex>,
         started: rustudio_core::time::Instant,
+        dt: f32,
     ) {
+        // Accumulate even across cached server frames. Effects must be ready
+        // before the scene transparency pass, including its water snapshot.
+        self.effects_accum_dt = (self.effects_accum_dt + self.fixed_dt.unwrap_or(dt)).min(mech::FX_DT_MAX);
         let playing = self.is_playing();
         // In multi-window Server & Clients mode, while a Client window has OS
         // focus the Main Server viewport renders at lightweight preview quality
@@ -3281,13 +3285,40 @@ impl Game {
         if !bg_server {
             self.maybe_begin_pixel_inspect(rect, rrect, size, &lights, &[]);
         }
+        // (RUSTUDIO_NO_FX leaves them out, to measure their cost.)
+        if self.renderer.is_some() && std::env::var_os("RUSTUDIO_NO_FX").is_none() {
+            let fx_dt = std::mem::take(&mut self.effects_accum_dt);
+            let doc_dir = self.doc.path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
+            let Game { doc, cam, assets, play, gui, effects, lighting, .. } = self;
+            let server = play.as_ref().filter(|s| s.showing == rustudio_engine::runtime::Side::Client).and_then(|s| {
+                let id = s.other_doc_id()?;
+                Some((id, &s.map.s2c))
+            });
+            let s2c = server.map(|(_, m)| move |r: Ref| m.get(&r).copied());
+            let live = effects.frame(
+                rustudio_render::effects::FrameIn {
+                    doc,
+                    cam,
+                    rect: rrect,
+                    dt: fx_dt,
+                    quality,
+                    texture: &mut |id| gui.fx_texture(ctx, assets, doc_dir.as_deref(), id),
+                    light: &lighting.fx,
+                    glass: &[],
+                    server: server.zip(s2c.as_ref()).map(|((id, _), f)| (id, f as &dyn Fn(Ref) -> Option<Ref>)),
+                },
+            );
+            if live {
+                ctx.request_repaint();
+            }
+        }
         let vp_render = rustudio_core::bench::scope("vp_render");
         let tex = match (self.renderer.as_mut(), self.render_state.as_ref()) {
             (Some(r), Some(rs)) => {
                 if bg_server {
                     r.set_preserve_shadow_cache(true);
                 }
-                r.render(
+                r.render_with_effects(
                     rs,
                     size,
                     &Frame {
@@ -3311,6 +3342,7 @@ impl Game {
                         probe,
                         wireframe: self.show_wireframe,
                     },
+                    self.effects.drawn(),
                 )
             }
             _ => None,
@@ -3711,43 +3743,9 @@ impl Game {
         }
     }
 
-    pub fn finish_view_gui(&mut self, ctx: &egui::Context, rect: Rect, dt: f32) {
+    pub fn finish_view_gui(&mut self, ctx: &egui::Context, _rect: Rect, dt: f32) {
         let has_pending = self.renderer.as_ref().is_some_and(|r| r.has_pending_frame());
         let step_dt = self.fixed_dt.unwrap_or(dt);
-        self.effects_accum_dt = (self.effects_accum_dt + step_dt).min(rustudio_core::mech::FX_DT_MAX);
-        // ParticleEmitters, Beams and Trails: triangles in the same pass, after
-        // the GUIs (round 25).
-        // (RUSTUDIO_NO_FX leaves them out, to measure their cost.)
-        if has_pending && std::env::var_os("RUSTUDIO_NO_FX").is_none() {
-            let fx_dt = std::mem::take(&mut self.effects_accum_dt);
-            let quality = self.quality_profile();
-            let doc_dir = self.doc.path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
-            let Game { doc, cam, scene, assets, play, gui, effects, lighting, .. } = self;
-            // (round 26: see-through parts dim the effects behind them; the
-            // server's :Emit reaches the client's view)
-            let glass = if effects.is_empty() { Vec::new() } else { effects.glass(scene, cam) };
-            let server = play.as_ref().filter(|s| s.showing == rustudio_engine::runtime::Side::Client).and_then(|s| {
-                let id = s.other_doc_id()?;
-                Some((id, &s.map.s2c))
-            });
-            let s2c = server.map(|(_, m)| move |r: Ref| m.get(&r).copied());
-            let live = effects.frame(
-                rustudio_render::effects::FrameIn {
-                    doc,
-                    cam,
-                    rect,
-                    dt: fx_dt,
-                    quality,
-                    texture: &mut |id| gui.fx_texture(&ctx, assets, doc_dir.as_deref(), id),
-                    light: &lighting.fx,
-                    glass: &glass,
-                    server: server.zip(s2c.as_ref()).map(|((id, _), f)| (id, f as &dyn Fn(Ref) -> Option<Ref>)),
-                },
-            );
-            if live {
-                ctx.request_repaint();
-            }
-        }
         // SurfaceGuis / BillboardGuis behind the world stay behind it (round 23).
         if has_pending {
             let ff = self.forcefield_draws();
@@ -3764,7 +3762,7 @@ impl Game {
                 let _g = rustudio_core::bench::scope("gui_world_pass");
                 // The same tone curve rule as the 3D view (lighting::tone_curve_on).
                 let curve = rustudio_render::lighting::tone_curve_on(&self.doc).then_some(mech::TONE_CURVE_DEFAULT);
-                r.draw_world_gui(rs, ctx.font_texture_update(), &self.gui.world_batches, self.effects.drawn(), curve);
+                r.draw_world_gui(rs, ctx.font_texture_update(), &self.gui.world_batches, curve);
                 // ForceField energy bubbles in linear HDR before post-processing (forcefield.rs).
                 r.draw_forcefields(
                     rs,
@@ -5698,10 +5696,10 @@ impl Game {
         }
         let painter = ui.painter_at(rect);
         self.sync_view_draws(&ctx);
-        self.draw_world(&ctx, &painter, rect, Vec::new(), started);
+        let dt = self.fixed_dt.unwrap_or_else(|| ctx.input(|i| i.stable_dt).min(0.1));
+        self.draw_world(&ctx, &painter, rect, Vec::new(), started, dt);
         let gui_took = self.draw_view_gui(&ctx, &painter, rect, &resp, true);
         self.render_viewport_frames(&Default::default());
-        let dt = self.fixed_dt.unwrap_or_else(|| ctx.input(|i| i.stable_dt).min(0.1));
         self.finish_view_gui(&ctx, rect, dt);
         self.finish_pixel_inspect();
         self.poll_pixel_inspect(&ctx);
@@ -6057,6 +6055,10 @@ impl Game {
             Some(rustudio_render::quality::Profile::at(3))
         };
         let mut extra_active = false;
+        let fx_step_dt = self.fixed_dt.unwrap_or(dt);
+        if let Some(win) = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
+            win.effects_accum_dt = (win.effects_accum_dt + fx_step_dt).min(rustudio_core::mech::FX_DT_MAX);
+        }
         let (tex, wire_texts) = if render_3d {
             let _s3d = rustudio_core::bench::scope("client_win_3d");
             // Keep shared Terrain chunks streaming around this Client's camera
@@ -6113,12 +6115,34 @@ impl Game {
                 .is_none_or(|p| p.clouds())
                 .then(|| rustudio_render::clouds::look(&self.doc))
                 .flatten();
+            let _sfx = rustudio_core::bench::scope("client_win_fx");
+            if self.renderer.is_some() && std::env::var_os("RUSTUDIO_NO_FX").is_none() {
+                let Game { doc, cam, assets, play, gui, lighting, .. } = self;
+                if let Some(win) = play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
+                    let fx_dt = std::mem::take(&mut win.effects_accum_dt);
+                    let doc_dir = doc.path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
+                    let _ = win.effects.frame(rustudio_render::effects::FrameIn {
+                        doc,
+                        cam,
+                        rect,
+                        dt: fx_dt,
+                        quality,
+                        texture: &mut |id| gui.fx_texture(&ctx, assets, doc_dir.as_deref(), id),
+                        light: &lighting.fx,
+                        glass: &[],
+                        server: None,
+                    });
+                }
+            }
+            drop(_sfx);
+            let fx = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx))
+                .and_then(|w| w.effects.drawn());
             let tex = match (self.renderer.as_mut(), self.render_state.as_ref()) {
                 (Some(r), Some(rs)) => {
                     if !hi_q {
                         r.set_preserve_shadow_cache(true);
                     }
-                    r.render(
+                    r.render_with_effects(
                         rs,
                         size,
                         &Frame {
@@ -6141,6 +6165,7 @@ impl Game {
                             probe: None,
                             wireframe: self.show_wireframe,
                         },
+                        fx,
                     )
                 }
                 _ => None,
@@ -6257,30 +6282,7 @@ impl Game {
         // 4. Finish this Client's 3D pass (world GUIs + per-window particles +
         //    postfx, plus forcefields/highlights on the focused Client) and
         //    restore the Main window's render target.
-        let fx_step_dt = self.fixed_dt.unwrap_or(dt);
-        if let Some(win) = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
-            win.effects_accum_dt = (win.effects_accum_dt + fx_step_dt).min(rustudio_core::mech::FX_DT_MAX);
-        }
         if render_3d {
-            let _sfx = rustudio_core::bench::scope("client_win_fx");
-            if self.renderer.is_some() && std::env::var_os("RUSTUDIO_NO_FX").is_none() {
-                let Game { cam, assets, play, gui, lighting, .. } = self;
-                if let Some(win) = play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
-                    let fx_dt = std::mem::take(&mut win.effects_accum_dt);
-                    let glass = if win.effects.is_empty() { Vec::new() } else { win.effects.glass(&win.scene, cam) };
-                    let _ = win.effects.frame(rustudio_render::effects::FrameIn {
-                        doc: &mut win.doc,
-                        cam,
-                        rect,
-                        dt: fx_dt,
-                        quality,
-                        texture: &mut |id| gui.fx_texture(&ctx, assets, doc_dir.as_deref(), id),
-                        light: &lighting.fx,
-                        glass: &glass,
-                        server: None,
-                    });
-                }
-            }
             let swapped_fx = self.swap_client_window_scene(idx);
             let ff = if hi_q { self.forcefield_draws() } else { Vec::new() };
             if hi_q && !ff.is_empty() {
@@ -6294,11 +6296,11 @@ impl Game {
             let Game { renderer, render_state, play, cam, forcefield_clock, .. } = self;
             if let (Some(r), Some(rs)) = (renderer.as_mut(), render_state.as_ref()) {
                 let empty_batches = Vec::new();
-                let (world_batches, fx) = match play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
-                    Some(w) => (&w.gui.world_batches, w.effects.drawn()),
-                    None => (&empty_batches, None),
+                let world_batches = match play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
+                    Some(w) => &w.gui.world_batches,
+                    None => &empty_batches,
                 };
-                r.draw_world_gui(rs, ctx.font_texture_update(), world_batches, fx, curve);
+                r.draw_world_gui(rs, ctx.font_texture_update(), world_batches, curve);
                 if !ff.is_empty() {
                     r.draw_forcefields(
                         rs,

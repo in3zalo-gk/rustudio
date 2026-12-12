@@ -2754,10 +2754,10 @@ impl Editor {
             // Render at the real viewport's physical size (respecting user
             // Performance resolution, bypassing any device/test size override).
             let previous = self.game.view_render_size.take();
-            self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started);
+            self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started, dt);
             self.game.view_render_size = previous;
         } else {
-            self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started);
+            self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started, dt);
         }
         self.hud.viewport_drawn |= self.game.viewport_drawn;
         self.hud.viewport_layer = Some(resp.layer_id);

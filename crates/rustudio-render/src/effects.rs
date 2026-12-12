@@ -1,5 +1,5 @@
 //! ParticleEmitters, Beams and Trails (round 25): simulated on the CPU every
-//! frame and drawn as extra triangles in the world GUI pass (world_gui.rs),
+//! frame and drawn with translucent geometry in the 3D scene (world_gui.rs),
 //! so the scene's depth hides them and LightInfluence / Brightness, the
 //! scene's tone curve and its fog apply as in Studio's ParticleCustomFS and
 //! TrailFSLight (docs/MECHANICS.md "Round 25").
@@ -1987,6 +1987,12 @@ impl<'a> View<'a> {
             glass_idx: std::cell::RefCell::new(glass_idx),
         }
     }
+    // Studio 0.750: every transparent effect submits a
+    // camera-forward dot product and its own additive bias.
+    fn effect_depth(&self, origin: Vec3, zoffset: f32) -> f32 {
+        (origin - self.pos).dot(self.forward) + (mech::FX_SORT_BIAS - zoffset)
+    }
+
     /// The see-through parts in front of an effect (centre `c`, radius
     /// `r`, `glass_between`), listed for the GPU: (first, count) in
     /// FxFrame::glass_idx. The vertex shader dims the effect by each one
@@ -2098,23 +2104,18 @@ impl Kept {
         Kept { tex, vertices, indices, centre: (lo + hi) * 0.5, radius: (hi - lo).length() * 0.5 }
     }
 
-    /// This frame's glass list and texture scroll, and how far it is
-    /// (`strip`'s `far`).
+    /// Update cached beam vertices and use the same endpoint midpoint
+    /// as a newly built beam. FaceCamera offsets leave row centres intact.
     fn frame(&mut self, view: &View, scroll: f32) -> f32 {
         let glass = view.glass_ids(self.centre, self.radius, None);
         let scroll = if self.tex.1 { scroll } else { 0.0 };
-        let mut far = 0.0f32;
         for v in self.vertices.iter_mut() {
             v.glass = glass;
             v.scroll = scroll;
         }
-        // (a row's two vertices share its centre)
-        for v in self.vertices.iter().step_by(2) {
-            let p = Vec3::from(v.at);
-            let shifted = if v.zoff != 0.0 { p + (view.pos - p).normalize_or_zero() * v.zoff } else { p };
-            far = far.max((shifted - view.pos).dot(view.forward));
-        }
-        far
+        let first = &self.vertices[0];
+        let last = &self.vertices[self.vertices.len() - 1];
+        view.effect_depth((Vec3::from(first.at) + Vec3::from(last.at)) * 0.5, first.zoff)
     }
 }
 
@@ -2598,12 +2599,9 @@ fn particles_build(
         ParticleShader::CurveModulate => Geom::CurveModulate(out),
         ParticleShader::Custom => Geom::Particles(out),
     };
-    // Studio `ParticleEmitter::enqueueRenderOperation` ( ->
-    // `RenderView::getViewDepth`): emitter sort depth is the emitter's world
-    // origin depth biased by `(-0.1 - ZOffset)`, NOT `max(particle depth)`.
-    // Using the emitter origin + ZOffset keeps layered VFX emitters strictly
-    // ordered without per-particle drift causing frame-to-frame flickering.
-    let emitter_dist = (xf.pos - view.pos).dot(view.forward) - 0.1 - c.zoffset;
+    // Studio 0.750: sort the emitter by its world origin,
+    // so individual particle motion cannot reorder co-located emitters.
+    let emitter_dist = view.effect_depth(xf.pos, c.zoffset);
     Some(Draw { dist: emitter_dist, order: 0, texture: tex.0, wrap: false, source: Ref::none(), geom })
 }
 
@@ -2628,6 +2626,7 @@ fn particles_draw(
 /// is taken off every u on the GPU (Beam.TextureSpeed).
 #[allow(clippy::too_many_arguments)]
 fn strip(
+    dist: f32,
     rows: &[(Vec3, Vec3, f32, f32)],
     color: &CSeq,
     transparency: &Seq,
@@ -2663,7 +2662,6 @@ fn strip(
     let gpu = look.gpu(beam_shadow);
     let mut vertices = Vec::with_capacity(rows.len() * 2);
     let mut indices = Vec::with_capacity((rows.len() - 1) * 6);
-    let mut far = 0.0f32;
     for (i, &(p, side, t, u)) in rows.iter().enumerate() {
         // Beams: ZOffset moves the whole beam toward the camera (TrailVS;
         // the GPU moves the row, as here).
@@ -2697,7 +2695,6 @@ fn strip(
                 scroll,
             });
         }
-        far = far.max((shifted - view.pos).dot(view.forward));
         if i > 0 {
             let b = (i as u32 - 1) * 2;
             indices.extend_from_slice(&[b, b + 1, b + 3, b, b + 3, b + 2]);
@@ -2705,7 +2702,7 @@ fn strip(
     }
     // (clamped when untextured: repeat would filter egui's white texel at
     // the atlas corner with the far edges' empty ones)
-    Some(Draw { dist: far, order: 0, texture: tex.0, wrap: tex.1, source: Ref::none(), geom: Geom::Strip(vertices, indices) })
+    Some(Draw { dist, order: 0, texture: tex.0, wrap: tex.1, source: Ref::none(), geom: Geom::Strip(vertices, indices) })
 }
 
 fn bezier(p: [Vec3; 4], t: f32) -> (Vec3, Vec3) {
@@ -2791,7 +2788,9 @@ fn beam_draw(c: &BeamCfg, ends: (Option<Xform>, Option<Xform>), view: &View, tim
             (p, side * (w * 0.5), t, u)
         })
         .collect();
-    strip(&rows, &c.color, &c.transparency, 0.0, &c.look, c.zoffset, true, &face, scroll, view, tex)
+    // Studio 0.750 BeamNode queues the whole curve once.
+    let midpoint = (x0.pos + x1.pos) * 0.5;
+    strip(view.effect_depth(midpoint, c.zoffset), &rows, &c.color, &c.transparency, 0.0, &c.look, c.zoffset, true, &face, scroll, view, tex)
 }
 
 /// Where a trail point of this age reads its Color (and WidthScale and a
@@ -2874,7 +2873,8 @@ impl TrailState {
             .collect();
         // (Transparency leads by FX_TRAIL_FADE_LEAD, not FX_TRAIL_AGE_LEAD)
         let fade_back = (mech::FX_TRAIL_AGE_LEAD - mech::FX_TRAIL_FADE_LEAD) / c.life;
-        strip(&rows, &c.color, &c.transparency, fade_back, &c.look, 0.0, false, &[], 0.0, view, tex)
+        // Studio 0.750 TrailNode uses the final sample.
+        strip(view.effect_depth(rows.last()?.0, 0.0), &rows, &c.color, &c.transparency, fade_back, &c.look, 0.0, false, &[], 0.0, view, tex)
     }
 }
 
@@ -3015,7 +3015,7 @@ impl Effects {
         out
     }
 
-    /// This frame's effects for the world GUI pass (once per `frame`).
+    /// This frame's effects for the transparency pass (once per `frame`).
     pub fn drawn(&mut self) -> Option<&FxFrame> {
         std::mem::take(&mut self.fresh).then_some(&self.out)
     }
@@ -3559,7 +3559,7 @@ impl Effects {
                     let keep = !view.check;
                     n_beams += 1;
                     if let Some(k) = self.kept.get_mut(&r).filter(|k| keep && k.tex == tex) {
-                        let far = k.frame(&view, beam_scroll(c, now, self.beam_phase.get(&r).copied()));
+                        let depth = k.frame(&view, beam_scroll(c, now, self.beam_phase.get(&r).copied()));
                         n_kept += 1;
                         if pose_check() {
                             // (the kept strip against a fresh one, glass aside)
@@ -3582,8 +3582,8 @@ impl Effects {
                             }
                         }
                         t_strip += rustudio_core::bench::now() - t0;
-                        if far < mech::FX_MAX_DIST {
-                            draws.push(Draw { dist: far, order: index * 4, texture: tex.0, wrap: tex.1, source: r, geom: Geom::Kept(r) });
+                        if depth < mech::FX_MAX_DIST {
+                            draws.push(Draw { dist: depth, order: index * 4, texture: tex.0, wrap: tex.1, source: r, geom: Geom::Kept(r) });
                         }
                         continue;
                     }
@@ -3874,6 +3874,7 @@ impl Effects {
         let l = f.light;
         out.light = [l.ambient, l.outdoor, l.sun, l.env].map(|v| [v.x, v.y, v.z, 0.0]);
         for dr in draws {
+            out.sort_depth = dr.dist;
             let p0 = out.particles.len();
             let i0 = out.indices.len() as u32;
             match dr.geom {
@@ -3924,6 +3925,25 @@ mod tests {
         assert!(matches!(got.as_slice(), [(a, Req::Emit(7)), (b, Req::Clear), (c, Req::Offset(0.5))]
             if [*a, *b, *c] == [target; 3]));
         assert!(SnapshotRequests::capture(client, Some((server, &map))).0.is_empty());
+    }
+
+    #[test]
+    fn beam_depth_uses_endpoint_midpoint_and_zoffset_even_when_cached() {
+        let cam = Camera::default();
+        let light = SceneLight::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let view = View::new(&cam, rect, &light, &[], false, Vec::new());
+        let end = |depth: f32| Some(Xform { pos: view.pos + view.forward * depth, rot: Mat3::IDENTITY });
+        let mut c = beam_cfg(&Document::empty(), Ref::none());
+        c.zoffset = 2.0;
+        c.curve = (8.0, -6.0);
+        c.face_camera = true;
+        let tex = (TextureId::User(1), true);
+        let draw = beam_draw(&c, (end(5.0), end(25.0)), &view, 0.0, tex, None).unwrap();
+        assert!((draw.dist - 12.9).abs() < 1e-4);
+        let Geom::Strip(v, i) = draw.geom else { panic!("expected beam strip") };
+        let mut cached = Kept::new(tex, v, i);
+        assert!((cached.frame(&view, 0.25) - draw.dist).abs() < 1e-4);
     }
 
     #[test]
