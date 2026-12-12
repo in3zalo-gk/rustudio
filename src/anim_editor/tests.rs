@@ -446,6 +446,7 @@ fn headless_ui_renders_all_floating_windows_dialogs_menus_and_toasts() {
         ActiveDialog::ImportFromRoblox {
             asset_id_text: "123456".to_string(),
             error: None,
+            loading: false,
         },
         ActiveDialog::PublishToRoblox(crate::anim_editor::state::PublishToRobloxState {
             title: "Walk".to_string(),
@@ -3268,4 +3269,240 @@ fn viewport_dragger_shift_precision_preserves_pose_through_snap_transitions() {
             assert!(reset.rot.abs_diff_eq(Mat3::IDENTITY, 1e-5));
         }
     }
+}
+
+#[test]
+fn clip_editor_plus_imports_animation_from_roblox_id_and_handles_errors_and_cancel() {
+    use crate::anim_editor::model::AnimationPriority;
+    use crate::bee_animate::BeeAnimatePlugin;
+    use crate::plugin_host::native::{NativeHostCtx, NativePlugin};
+    use rbx_dom_weak::types::{CFrame, Enum, Matrix3, Vector3};
+    use rustudio_core::assets::AssetRef;
+
+    // 1. Create and cache a valid KeyframeSequence .rbxm under a synthetic asset ID.
+    let mut src = Document::new_place();
+    let sroot = src.dom.root_ref();
+    let kfs_ref = src.dom.insert(
+        sroot,
+        InstanceBuilder::new("KeyframeSequence")
+            .with_name("SprintClip")
+            .with_property("Loop", Variant::Bool(true))
+            .with_property("Priority", Variant::Enum(Enum::from_u32(2)))
+            .with_child(
+                InstanceBuilder::new("Keyframe")
+                    .with_name("Start")
+                    .with_property("Time", Variant::Float32(0.0))
+                    .with_child(
+                        InstanceBuilder::new("Pose")
+                            .with_name("Head")
+                            .with_property("Weight", Variant::Float32(1.0))
+                            .with_property("CFrame", Variant::CFrame(CFrame::identity())),
+                    ),
+            )
+            .with_child(
+                InstanceBuilder::new("Keyframe")
+                    .with_name("Mid")
+                    .with_property("Time", Variant::Float32(0.5))
+                    .with_child(
+                        InstanceBuilder::new("Pose")
+                            .with_name("Head")
+                            .with_property("Weight", Variant::Float32(1.0))
+                            .with_property(
+                                "CFrame",
+                                Variant::CFrame(CFrame::new(
+                                    Vector3::new(0.0, 2.0, 0.0),
+                                    Matrix3::identity(),
+                                )),
+                            ),
+                    ),
+            ),
+    );
+    let anim_bytes = src.encode(&[kfs_ref], false).expect("encode anim rbxm");
+
+    // Non-animation model bytes (Part) for negative test.
+    let mut bad_src = Document::new_place();
+    let broot = bad_src.dom.root_ref();
+    let part_ref = bad_src.dom.insert(broot, InstanceBuilder::new("Part").with_name("NotAnAnim"));
+    let bad_bytes = bad_src.encode(&[part_ref], false).expect("encode part rbxm");
+
+    const GOOD_ID: u64 = 9_876_543_210_991;
+    const BAD_ID: u64 = 9_876_543_210_992;
+    struct Cleanup(Vec<std::path::PathBuf>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let good_path = rustudio_core::assets::cache_path(AssetRef { id: GOOD_ID, version: None });
+    let bad_path = rustudio_core::assets::cache_path(AssetRef { id: BAD_ID, version: None });
+    if let Some(p) = good_path.parent() {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    std::fs::write(&good_path, &anim_bytes).unwrap();
+    std::fs::write(&bad_path, &bad_bytes).unwrap();
+    let _cleanup = Cleanup(vec![good_path, bad_path]);
+
+    let (mut doc, rig_ref) = build_r15_rig_document();
+    doc.selection = vec![rig_ref];
+    let mut cam = Camera::default();
+    let mut bee = BeeAnimatePlugin::default();
+    let mut requests = Vec::new();
+    {
+        let mut ctx = NativeHostCtx {
+            doc: &mut doc,
+            cam: &mut cam,
+            is_playing: false,
+            play_side: None,
+            interactive: true,
+            requests: &mut requests,
+        };
+        bee.tick(&mut ctx, true);
+    }
+
+    // Trigger Import from Roblox via the real worker path and poll until loaded.
+    bee.inner.state.active_dialog = ActiveDialog::ImportFromRoblox {
+        asset_id_text: format!("rbxassetid://{GOOD_ID}"),
+        error: None,
+        loading: true,
+    };
+    let tx = {
+        let mut ctx = NativeHostCtx {
+            doc: &mut doc,
+            cam: &mut cam,
+            is_playing: false,
+            play_side: None,
+            interactive: true,
+            requests: &mut requests,
+        };
+        bee.inner.handle_dialog_outcome_for_test(
+            crate::anim_editor::ui_dialogs::DialogOutcome::ImportFromRoblox(GOOD_ID),
+            &mut ctx,
+        );
+    };
+    let _ = tx;
+
+    for _ in 0..100 {
+        let mut ctx = NativeHostCtx {
+            doc: &mut doc,
+            cam: &mut cam,
+            is_playing: false,
+            play_side: None,
+            interactive: true,
+            requests: &mut requests,
+        };
+        bee.tick(&mut ctx, true);
+        if matches!(bee.inner.state.active_dialog, ActiveDialog::None) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        matches!(bee.inner.state.active_dialog, ActiveDialog::None),
+        "dialog should close on successful import: {:?}",
+        bee.inner.state.active_dialog
+    );
+    let data = bee
+        .inner
+        .state
+        .animation_data
+        .as_ref()
+        .expect("imported animation data");
+    assert_eq!(data.metadata.name, "SprintClip");
+    assert!(data.metadata.looping);
+    assert_eq!(data.metadata.priority, AnimationPriority::Action);
+    let head = data
+        .instances
+        .get("Root")
+        .and_then(|r| r.tracks.get("Head"))
+        .expect("Head track must be imported");
+    assert_eq!(head.keyframes.len(), 2);
+
+    // 2. Non-animation asset keeps dialog open with inline error and preserves loaded clip.
+    bee.inner.state.active_dialog = ActiveDialog::ImportFromRoblox {
+        asset_id_text: BAD_ID.to_string(),
+        error: None,
+        loading: true,
+    };
+    {
+        let mut ctx = NativeHostCtx {
+            doc: &mut doc,
+            cam: &mut cam,
+            is_playing: false,
+            play_side: None,
+            interactive: true,
+            requests: &mut requests,
+        };
+        bee.inner.handle_dialog_outcome_for_test(
+            crate::anim_editor::ui_dialogs::DialogOutcome::ImportFromRoblox(BAD_ID),
+            &mut ctx,
+        );
+    }
+    for _ in 0..100 {
+        let mut ctx = NativeHostCtx {
+            doc: &mut doc,
+            cam: &mut cam,
+            is_playing: false,
+            play_side: None,
+            interactive: true,
+            requests: &mut requests,
+        };
+        bee.tick(&mut ctx, true);
+        if matches!(
+            bee.inner.state.active_dialog,
+            ActiveDialog::ImportFromRoblox { loading: false, .. }
+        ) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    match &bee.inner.state.active_dialog {
+        ActiveDialog::ImportFromRoblox { error, loading, .. } => {
+            assert!(!loading);
+            assert!(
+                error.as_deref().is_some_and(|e| e.contains("not a valid animation")),
+                "expected invalid animation error, got {error:?}"
+            );
+        }
+        other => panic!("expected ImportFromRoblox error dialog, got {other:?}"),
+    }
+    assert_eq!(
+        bee.inner.state.animation_data.as_ref().unwrap().metadata.name,
+        "SprintClip"
+    );
+
+    // 3. Cancelled import ignores late worker reply.
+    bee.inner.state.active_dialog = ActiveDialog::None;
+    {
+        let mut ctx = NativeHostCtx {
+            doc: &mut doc,
+            cam: &mut cam,
+            is_playing: false,
+            play_side: None,
+            interactive: true,
+            requests: &mut requests,
+        };
+        bee.inner.handle_dialog_outcome_for_test(
+            crate::anim_editor::ui_dialogs::DialogOutcome::ImportFromRoblox(BAD_ID),
+            &mut ctx,
+        );
+    }
+    for _ in 0..20 {
+        let mut ctx = NativeHostCtx {
+            doc: &mut doc,
+            cam: &mut cam,
+            is_playing: false,
+            play_side: None,
+            interactive: true,
+            requests: &mut requests,
+        };
+        bee.tick(&mut ctx, true);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(matches!(bee.inner.state.active_dialog, ActiveDialog::None));
+    assert_eq!(
+        bee.inner.state.animation_data.as_ref().unwrap().metadata.name,
+        "SprintClip"
+    );
 }

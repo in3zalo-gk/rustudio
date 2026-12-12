@@ -758,6 +758,7 @@ pub enum ActiveDialog {
     ImportFromRoblox {
         asset_id_text: String,
         error: Option<String>,
+        loading: bool,
     },
     PublishToRoblox(PublishToRobloxState),
     InProgress {
