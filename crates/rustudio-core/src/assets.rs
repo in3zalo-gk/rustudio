@@ -1964,7 +1964,7 @@ fn read_cache_file(path: &Path) -> Option<Vec<u8>> {
 /// Atomically writes a non-empty asset file into the disk cache via a sibling
 /// temporary file and rename so concurrent readers on Windows/Unix never read
 /// a partially written or truncated 0-byte file.
-fn write_cache_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_cache_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if bytes.is_empty() {
         return Ok(());
     }

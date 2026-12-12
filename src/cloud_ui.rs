@@ -973,25 +973,28 @@ impl CloudUi {
                         ),
                     ));
                 }
-                let mut bytes = Vec::new();
-                // Consumes and drops `snapshot` (releasing the CoW `WeakDom` Arc)
-                // before any Roblox HTTP upload begins.
-                snapshot
-                    .encode_binary_zstd(&mut bytes)
-                    .map_err(|err| format!("Could not encode the place: {err}"))?;
-                let (mut origin, outcome) = if let Some(origin) = job.origin.take() {
-                    let outcome = api.save_place(&origin, &bytes, false, job.vt, overwrite)
-                        .map_err(|err| err.0)?;
-                    (origin, outcome)
-                } else {
-                    let mut origin = api.resolve(job.place).map_err(|err| err.0)?;
-                    if origin.universe_id != job.universe {
-                        return Err("The selected place belongs to a different universe".into());
+                let linked = job.origin.is_some();
+                let mut origin = match job.origin.take() {
+                    Some(origin) if origin.creator_id != 0 => origin,
+                    other => {
+                        let mut resolved = api.resolve(job.place).map_err(|err| err.0)?;
+                        if let Some(old) = other {
+                            resolved.version = old.version;
+                        }
+                        resolved.local_copy = resolved.team_create == Some(true);
+                        resolved
                     }
-                    origin.local_copy = origin.team_create == Some(true);
+                };
+                if origin.universe_id != job.universe || origin.place_id != job.place {
+                    return Err("The selected place belongs to a different destination".into());
+                }
+                let bytes = rustudio_core::texture_pack::publish::encode_cloud_place(snapshot, &api, &origin)?;
+                let outcome = if linked {
+                    api.save_place(&origin, &bytes, false, job.vt, overwrite).map_err(|err| err.0)?
+                } else {
                     let version = api.upload_place(job.universe, job.place, &bytes, false, job.vt)
                         .map_err(|err| err.0)?;
-                    (origin, SaveOutcome::Saved { version })
+                    SaveOutcome::Saved { version }
                 };
                 if let SaveOutcome::Saved { version } = outcome {
                     if let Some(av) = avatar_type {

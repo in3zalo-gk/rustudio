@@ -5887,6 +5887,37 @@ pub fn prop_twins(
     name: &str,
     value: &Variant,
 ) -> Vec<(&'static str, Variant)> {
+    let mut twins = property_aliases(class, inst, name, value);
+    // A saved pack is derived from the maps and alpha mode. Keep its removal
+    // in the same undo step as an edit, so publishing can rebuild it. Scalar
+    // emission/tint changes do not affect the descriptor.
+    if class == "SurfaceAppearance" && matches!(name,
+        "AlphaMode" | "ColorMap" | "ColorMapContent" | "NormalMap" | "NormalMapContent"
+        | "MetalnessMap" | "MetalnessMapContent" | "RoughnessMap" | "RoughnessMapContent"
+        | "EmissiveMaskContent" | "EmissiveMask")
+    {
+        if let Some(i) = inst.filter(|i| i.properties.get(&ustr(name)) != Some(value)) {
+            for key in ["TexturePack", "TexturePackContent"] {
+                let Some(pack) = i.properties.get(&ustr(key)) else { continue };
+                if content_string(Some(pack.clone())).is_none() { continue; }
+                let empty = match pack {
+                    Variant::Content(_) => Variant::Content(rbx_dom_weak::types::Content::none()),
+                    Variant::String(_) => Variant::String(String::new()),
+                    _ => Variant::ContentId(rbx_dom_weak::types::ContentId::new()),
+                };
+                twins.push((key, empty));
+            }
+        }
+    }
+    twins
+}
+
+fn property_aliases(
+    class: &str,
+    inst: Option<&rbx_dom_weak::Instance>,
+    name: &str,
+    value: &Variant,
+) -> Vec<(&'static str, Variant)> {
     if let Some(pair) = screen_insets_twin(class, inst, name, value)
         .or_else(|| lighting_time_twin(class, name, value))
     {
