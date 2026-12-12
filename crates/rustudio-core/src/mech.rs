@@ -527,15 +527,12 @@ pub const JOURNAL_READER_LAG: usize = 200_000; // journal entries a reader may f
 pub const WATER_COLOR_DEFAULT: [u8; 3] = [12, 84, 92]; // Terrain.WaterColor default
 pub const WATER_TRANSPARENCY_DEFAULT: f32 = 0.3; // Terrain.WaterTransparency default
 pub const WATER_REFLECTANCE_DEFAULT: f32 = 1.0; // Terrain.WaterReflectance default
-// Round 24 water (water.rs, after Studio's SmoothWater FS / VS HQ). The
-// shader's forms follow Studio's; these rates and scales
-// feed its CB3 constants, which the engine sets, and are estimated.
-pub const WATER_WAVE_SIZE_DEFAULT: f32 = 0.15; // Terrain.WaterWaveSize default
-pub const WATER_WAVE_SPEED_DEFAULT: f32 = 10.0; // Terrain.WaterWaveSpeed default
-pub const WATER_FRAMES_PER_SPEED: f32 = 0.8; // normal-map frames / s per WaterWaveSpeed (estimated: 8 / s at the default 10)
-pub const WATER_WAVE_NUMBER: f32 = 0.2; // the VS sine waves' wave number, rad / stud (CB3[0].x, estimated)
-pub const WATER_WAVE_PHASE_PER_SPEED: f32 = 0.1; // their phase, rad / s per WaterWaveSpeed (CB3[0].y, estimated)
-pub const WATER_WAVE_AMPLITUDE: f32 = 1.0; // studs per WaterWaveSize (CB3[0].z, estimated)
+// Terrain water. Studio 0.750 updateWater and normal-map binding, see MECHANICS.md.
+pub const WATER_WAVE_SIZE_DEFAULT: f32 = 0.15;
+pub const WATER_WAVE_SPEED_DEFAULT: f32 = 10.0;
+pub const WATER_NORMAL_PERIOD: f64 = 20.0; // studs of accumulated wave travel per loop
+pub const WATER_WAVELENGTH_SCALE: f32 = 85.0; // studs times sqrt(WaterWaveSize)
+pub const WATER_MIN_WAVELENGTH: f32 = 0.001;
 pub const WATER_WAVE_FADE: f32 = 1.0 / 800.0; // waves fade out by this many studs of view depth (CB0[28].y, estimated)
 pub const WATER_DEPTH_SCALE: f32 = 0.0003; // how fast the bottom fades into WaterColor per stud of water (to Studio's 500-stud depth cap), × (1 − T) / (T + WATER_DEPTH_SOFT) (CB3[2].x, fitted to place-b-water W1/W2: 0.05 → MAE 25.5 / 20.6, 0.005 → 20.5 / 17.8, this → 17.1 / 15.7; Studio shows the bottom through 50+ studs at T 0.3)
 pub const WATER_DEPTH_SOFT: f32 = 0.05;

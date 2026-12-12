@@ -2658,48 +2658,50 @@ struct WaterParams {
 @group(2) @binding(3) var scene_color: texture_2d<f32>;
 @group(2) @binding(4) var scene_depth: texture_depth_multisampled_2d;
 
+// SmoothWaterVSUnified uses the same projection axes as SmoothCluster.
+// Apply each corner's offset before interpolation, without packing large
+// integers into the interpolated barycentric coordinates.
+fn water_projection(p: vec3<f32>, packed: f32) -> vec3<f32> {
+    let axis = min(u32(packed) & 31u, 17u);
+    let r = floor(packed / 32.0);
+    let uv = vec2<f32>(dot(p, TERRAIN_U[axis]), dot(p, TERRAIN_V[axis])) * 0.05
+        + vec2<f32>(r, floor(r * 2.6651442)) * 0.1;
+    return vec3<f32>(uv, select(0.0, 1.0, axis >= 8u));
+}
+
 @vertex
 fn vs_water(v: PartIn) -> PartOut {
     var o = part_out(v);
     let rel = o.p0.xyz;
     let p = rel + g.cam_pos.xyz;
     // Two crossing sine waves (SmoothWater VS), fading with view depth.
-    let fade = clamp(1.0 - length(rel) * wp.view.z, 0.0, 1.0);
+    let fade = clamp(1.0 - o.clip.w * wp.view.z, 0.0, 1.0);
     let k = wp.wave.x;
     let dy = (sin((p.z - p.x) * k - wp.wave.y) + sin((p.z + p.x) * k + wp.wave.y)) * wp.wave.z * fade;
     let rel_w = vec3<f32>(rel.x, rel.y + dy, rel.z);
     o.p0 = vec4<f32>(rel_w, o.p0.w);
     o.clip = g.view_proj * vec4<f32>(rel_w, 1.0);
+    let axes = select(vec3<f32>(8.0), v.projection.xyz, v.projection.w > 0.0);
+    let world = rel_w + g.cam_pos.xyz;
+    o.p2 = vec4<f32>(water_projection(world, axes.x), v.uv.x);
+    o.p3 = vec4<f32>(water_projection(world, axes.y), v.uv.y);
+    o.p4 = vec4<f32>(water_projection(world, axes.z), 1.0 - v.uv.x - v.uv.y);
     return o;
 }
 
-/// A view ray's direction through NDC `ndc` (inv_view_proj is the
-/// ordinary projection's inverse, camera-relative).
-fn ray_dir(ndc: vec2<f32>) -> vec3<f32> {
-    let a = g.inv_view_proj * vec4<f32>(ndc, 0.0, 1.0);
-    let b = g.inv_view_proj * vec4<f32>(ndc, 1.0, 1.0);
-    return normalize(b.xyz / b.w - a.xyz / a.w);
-}
-
-/// The opaque scene's camera-relative position behind pixel `px`: the infinite
-/// reverse-Z depth is NEAR / view depth (wp.view.w = NEAR).
-fn scene_rel(px: vec2<f32>) -> vec3<f32> {
+// Every water depth test compares clip W. With infinite reverse Z this
+// is NEAR / depth, including for off-axis reflection rays. Avoid two
+// inverse projections and a forward projection per ray-march step.
+fn water_scene_depth(px: vec2<f32>) -> f32 {
     let size = vec2<i32>(textureDimensions(scene_depth));
     let c = clamp(vec2<i32>(px), vec2<i32>(0), size - vec2<i32>(1));
-    let d = textureLoad(scene_depth, c, 0);
-    let uv = (vec2<f32>(c) + 0.5) / vec2<f32>(size);
-    let dir = ray_dir(vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0));
-    if (d <= 1e-7) {
-        return dir * 1e6;
-    }
-    let fwd = ray_dir(vec2<f32>(0.0, 0.0));
-    return dir * ((wp.view.w / d) / max(dot(dir, fwd), 1e-3));
+    return wp.view.w / max(textureLoad(scene_depth, c, 0), 1e-7);
 }
 
-fn scene_rgb(px: vec2<f32>) -> vec3<f32> {
+fn water_scene_encoded(px: vec2<f32>) -> vec3<f32> {
     let size = vec2<i32>(textureDimensions(scene_color));
     let c = clamp(vec2<i32>(px), vec2<i32>(0), size - vec2<i32>(1));
-    return scene_dec(textureLoad(scene_color, c, 0).rgb);
+    return textureLoad(scene_color, c, 0).rgb;
 }
 
 // SmoothWaterFSUnified.7: eight bounded screen-space reflection steps.
@@ -2707,84 +2709,58 @@ fn scene_rgb(px: vec2<f32>) -> vec3<f32> {
 fn water_reflection(rel: vec3<f32>, ray: vec3<f32>, env: vec3<f32>) -> vec3<f32> {
     let origin = g.view_proj * vec4<f32>(rel, 1.0);
     let direction = g.view_proj * vec4<f32>(ray, 0.0);
+    // The final blend gives these rays zero screen-space weight. Avoid
+    // marching them, but preserve the projection math for all actual hits.
+    if (direction.w <= 0.0 || origin.w * 0.008 >= 3.9) { return env; }
     let bound = origin.w * 0.2;
     var travel = 1.0;
     for (var i = 0u; i < 8u; i++) {
         let probe = origin + direction * travel;
         let uv = probe.xy / probe.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
-        let hit = scene_rel(uv * wp.view.xy);
-        let depth = min((g.view_proj * vec4<f32>(hit, 1.0)).w, 500.0);
+        let depth = min(water_scene_depth(uv * wp.view.xy), 500.0);
         travel += clamp(depth - probe.w, -bound, bound);
     }
     let probe = origin + direction * travel;
-    let uv = probe.xy / probe.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
-    let depth = min((g.view_proj * vec4<f32>(scene_rel(uv * wp.view.xy), 1.0)).w, 500.0);
+    // SmoothWaterFSUnified tests the clamped G-buffer coordinate after
+    // the half-texel offset. A bottom-edge ray can still reflect the last
+    // row of geometry even if its unbounded UV is off screen.
+    let projected = probe.xy / probe.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
+    let half_texel = vec2<f32>(0.5) / wp.view.xy;
+    let uv = clamp(projected + half_texel, vec2<f32>(0.0), vec2<f32>(1.0)) - half_texel;
+    let depth = min(water_scene_depth(uv * wp.view.xy), 500.0);
     let valid = abs(uv.x - 0.5) < 0.55 && abs(uv.y - 0.5) < 0.5
-        && abs(depth - probe.w) < 10.0 && direction.w > 0.0;
+        && abs(depth - probe.w) < 10.0;
     let weight = select(0.0, clamp(3.9 - max(origin.w, probe.w) * 0.008, 0.0, 1.0), valid);
-    return mix(env, scene_rgb(uv * wp.view.xy), weight);
+    return mix(env, scene_dec(water_scene_encoded(uv * wp.view.xy)), weight);
 }
 
 @fragment
 fn fs_water(in: PartOut) -> @location(0) vec4<f32> {
     let pd = unpack_part(in);
     let in_world = pd.world;
-    let in_normal = pd.normal;
-    let in_uv = pd.uv;
     let px = in.clip.xy;
     let water_d = length(pd.rel);
-    // Its own depth test against the opaque scene (no depth attachment).
-    let behind = scene_rel(px);
-    let scene_d0 = (g.view_proj * vec4<f32>(behind, 1.0)).w;
+    // Test the opaque scene snapshot before writing the water depth.
+    let scene_d0 = water_scene_depth(px);
     let view_d = (g.view_proj * vec4<f32>(pd.rel, 1.0)).w;
     if (scene_d0 < view_d - 0.05) {
         discard;
     }
     // Native captured water uses cull-none and shades every interface.
     // Keep exit walls/bottoms; reverse-Z and scene depth resolve coverage.
-    let up = normalize(in_normal);
+    let up = in.p1.xyz;
     let v = normalize(-pd.rel);
-    // Ripples: the normal maps projected along the face's main axis every
-    // 20 studs (× 0.05), two frames blended; normal X / Y in .w / .y.
-    let a = abs(up);
-    var uv = in_world.xz;
-    var s = 1.0;
-    if (a.x > a.y && a.x >= a.z) {
-        uv = in_world.zy;
-        s = 0.0;
-    } else if (a.z > a.y && a.z > a.x) {
-        uv = in_world.xy;
-        s = 0.0;
-    }
-    uv = uv * 0.05;
-    // SmoothWaterVS / FS: each triangle corner shifts the map by its cell's
-    // random byte r, (r, floor(r × 2.6651442)) × 0.1, and the three corner
-    // samples are blended by barycentric weight, so the 20-stud tile never
-    // repeats visibly. The bytes and weights come packed in the UVs (water
-    // mesh, viewport.rs).
-    let packed_x = floor(in_uv.x * 0.25 + 1e-3);
-    let packed_y = floor(in_uv.y * 0.25 + 1e-3);
-    let r0 = packed_x - floor(packed_x / 256.0) * 256.0;
-    let r1 = floor(packed_x / 256.0);
-    let r2 = packed_y;
-    let b0 = clamp(in_uv.x - packed_x * 4.0, 0.0, 1.0);
-    let b1 = clamp(in_uv.y - packed_y * 4.0, 0.0, 1.0);
-    let bw = vec3<f32>(b0, b1, max(1.0 - b0 - b1, 0.0)) / max(b0 + b1 + max(1.0 - b0 - b1, 0.0), 1e-4);
-    let o0 = vec2<f32>(r0, floor(r0 * 2.6651442)) * 0.1;
-    let o1 = vec2<f32>(r1, floor(r1 * 2.6651442)) * 0.1;
-    let o2 = vec2<f32>(r2, floor(r2 * 2.6651442)) * 0.1;
-    // One derivative set for all three (the offsets are constant per triangle).
-    let ddx_uv = dpdx(uv);
-    let ddy_uv = dpdy(uv);
+    let weights = vec3<f32>(in.p2.w, in.p3.w, in.p4.w);
+    let s = dot(weights, vec3<f32>(in.p2.z, in.p3.z, in.p4.z));
     let fa = i32(wp.frames.x);
     let fb = i32(wp.frames.y);
     let t = mix(
-        textureSampleGrad(water_normals, water_sampler, uv + o0, fa, ddx_uv, ddy_uv) * bw.x
-            + textureSampleGrad(water_normals, water_sampler, uv + o1, fa, ddx_uv, ddy_uv) * bw.y
-            + textureSampleGrad(water_normals, water_sampler, uv + o2, fa, ddx_uv, ddy_uv) * bw.z,
-        textureSampleGrad(water_normals, water_sampler, uv + o0, fb, ddx_uv, ddy_uv) * bw.x
-            + textureSampleGrad(water_normals, water_sampler, uv + o1, fb, ddx_uv, ddy_uv) * bw.y
-            + textureSampleGrad(water_normals, water_sampler, uv + o2, fb, ddx_uv, ddy_uv) * bw.z,
+        textureSample(water_normals, water_sampler, in.p2.xy, fa) * weights.x
+            + textureSample(water_normals, water_sampler, in.p3.xy, fa) * weights.y
+            + textureSample(water_normals, water_sampler, in.p4.xy, fa) * weights.z,
+        textureSample(water_normals, water_sampler, in.p2.xy, fb) * weights.x
+            + textureSample(water_normals, water_sampler, in.p3.xy, fb) * weights.y
+            + textureSample(water_normals, water_sampler, in.p4.xy, fb) * weights.z,
         wp.wave.w);
     let xy = t.wy * 2.0 - vec2<f32>(1.0);
     let tz = sqrt(clamp(1.0 - dot(xy, xy), 0.0, 1.0));
@@ -2805,11 +2781,13 @@ fn fs_water(in: PartOut) -> @location(0) vec4<f32> {
     // view), unless what's there is in front of the water.
     let size = wp.view.xy;
     let px1 = px + nm.xz * 0.05 * size;
-    let scene_d1 = (g.view_proj * vec4<f32>(scene_rel(px1), 1.0)).w;
+    let scene_d1 = min(water_scene_depth(px1), 500.0);
     let k1 = clamp(scene_d1 - view_d, 0.0, 1.0);
-    let refr = mix(scene_rgb(px), scene_rgb(px1), k1);
+    // SmoothWaterFSUnified blends the encoded samples at a bank before
+    // squaring the result. A linear blend makes high-contrast edges too bright.
+    let refr = scene_dec(mix(water_scene_encoded(px), water_scene_encoded(px1), k1));
     // Studio's GBufferDepth holds view depth to 500 studs (× 500).
-    let depth = min(mix(scene_d0, scene_d1, k1), 500.0) - view_d;
+    let depth = mix(min(scene_d0, 500.0), scene_d1, k1) - view_d;
     // How much water colour covers it: by the depth of water looked
     // through, and all of it far away (view depth × 0.004 − 1).
     let cover = clamp(clamp(depth * wp.frames.z + wp.frames.w, 0.0, 1.0)
@@ -2824,11 +2802,17 @@ fn fs_water(in: PartOut) -> @location(0) vec4<f32> {
         let tint = mix(g.sky_grad[1].rgb, g.sky_grad[0].rgb, clamp(reflected.y * 1.5882353, 0.0, 1.0));
         let env = sky_color(reflected) * tint * water_sky;
         let fres = clamp((clamp(0.78 - 2.5 * abs(dot(nr, v)), 0.0, 1.0) + 0.3) * pd.emissive.x, 0.0, 1.0);
-        c = mix(under, water_reflection(pd.rel, reflected, env), fres);
-        // Sun glint: GGX, roughness 0.089 + 0.911 × the map's .x, F0 0.02.
+        // SmoothWaterFSUnified.8 adds 10% of local diffuse radiance on
+        // the reflected side and a separate GGX glint from each light.
+        let r = 0.089 + 0.911 * t.x;
+        var local: LocalPbr;
+        if (g.params.x > 0.0 || g.lightgrid.w > 0.0) {
+            local = local_pbr(in_world, select(nm, up, g.sun_color.w > 0.5), v, r, vec3<f32>(0.02), 1.0, 0.0);
+        }
+        c = mix(under, water_reflection(pd.rel, reflected, env) + local.diffuse * 0.1, fres);
+        // Sun glint uses the same roughness and F0 as the local lights.
         let l = normalize(g.sun_dir.xyz);
         let hv = normalize(v + l);
-        let r = 0.089 + 0.911 * t.x;
         let a2 = (r * r) * (r * r);
         let ndh = max(0.001, dot(nm, hv));
         let ldh = dot(l, hv);
@@ -2837,7 +2821,9 @@ fn fs_water(in: PartOut) -> @location(0) vec4<f32> {
         let den = (ndh * a2 - ndh) * ndh + 1.0;
         let dterm = (a2 + a2 * a2) / ((den * den) * (ldh * 3.0 + 0.5) * (ndh * 0.75 + 0.25));
         let spec_fade = clamp(1.0 - view_d * wp.view.z, 0.0, 1.0);
-        c += fr * dterm * clamp(dot(nm, l) * shadow, 0.0, 1.0) * g.sun_color.rgb * g.sun_dir.w * spec_fade * sun_cover();
+        let sun_spec = fr * dterm * clamp(dot(nm, l) * shadow, 0.0, 1.0)
+            * g.sun_color.rgb * g.sun_dir.w * sun_cover() * sun_cover();
+        c += (sun_spec + local.specular) * spec_fade;
     }
     var pp_w_fog = 0.0;
     if (g.fog.z > 0.5) {

@@ -1341,13 +1341,13 @@ GBufferDepth; SmoothWaterVS). `water.rs`, `fs_water`.
 
 | What | Studio | rustudio |
 |---|---|---|
-| Ripples | NormalMap1 / NormalMap2 (PlatformContent textures/water/normal_01..25.dds, DXT5, X in .w, Y in .y) blended by CB3[0].w, projected on the cell's axes × 0.05 (20 studs a tile) | the 25 frames as one mipmapped array, the face's main axis; frame rate 0.8 / s per WaterWaveSpeed (estimated) |
+| Ripples | NormalMap1 / NormalMap2 (PlatformContent textures/water/normal_01..25.dds, DXT5, X in .w, Y in .y) blended by CB3[0].w, projected on the cell's axes × 0.05 (20 studs a tile) | 25 mipmapped layers, three projected corner samples, 24 transitions per 20 studs of wave travel (Studio 0.750) |
 | Reflection normal | mix(geometric, mapped, 0.25) | same |
 | Refraction | the opaque scene (GBufferColor) at the pixel offset by mapped N.xz × 0.05 of the view, the unbent one where the bent sample is in front of the water | a copy of the opaque scene's colour after the opaque pass; the water tests the multisampled depth itself |
 | Depth blend | mix(refracted, lit WaterColor, clamp((scene depth − water depth) × CB3[2].x + CB3[2].y) + clamp(view depth × 0.004 − 1)); GBufferDepth holds to 500 studs | the same form; CB3[2].x fitted (`WATER_DEPTH_SCALE`): Studio shows the bottom through 50+ studs at WaterTransparency 0.3 |
 | Fresnel | (clamp(0.78 − 2.5 \|N·V\|) + 0.3) × occupancy × CB3[2].z, toward the env map × sky light | the same with WaterReflectance; the sky colour (no SSR) |
 | Sun glint | GGX, F0 0.02, roughness 0.089 + 0.911 × map .x, × N·L × shadow, fading by CB0[28].y | same; fade estimated |
-| Waves (VS) | y += (sin((z − x)k − φ) + sin((z + x)k + φ)) × amplitude × occupancy × fade | same form; k, φ rate and amplitude estimated (`WATER_WAVE_*`) |
+| Waves (VS) | y += (sin((z − x)k − φ) + sin((z + x)k + φ)) × amplitude × occupancy × fade | wave number and phase from Studio 0.750 (below). Shoreline occupancy and fade remain approximate |
 
 place-b-water (new place, `place_b_water.luau`): render 55.7 with round 23's LQ
 water (murky teal where Studio is clear and bright) → 60.2; terrain 56.1 → 60.8.

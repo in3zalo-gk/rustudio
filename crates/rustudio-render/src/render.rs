@@ -2674,6 +2674,44 @@ impl Drop for WaterChunk {
     }
 }
 
+/// Smooth water like solid terrain, using area-weighted face normals.
+/// At an open fan (a streamed chunk seam or bank), keep the field normal
+/// shared with the adjacent chunk instead of using a one-sided average.
+fn water_surface_normals(m: &rustudio_core::terrain::MaterialMesh) -> Vec<Vec3> {
+    let mut normals = vec![Vec3::ZERO; m.positions.len()];
+    let mut balance = vec![0i64; m.positions.len()];
+    for t in m.indices.chunks_exact(3) {
+        let [a, b, c] = [t[0], t[1], t[2]].map(|i| Vec3::from(m.positions[i as usize]));
+        let n = (b - a).cross(c - a);
+        for k in 0..3 {
+            let i = t[k] as usize;
+            normals[i] += n;
+            // Every neighbour appears once on each side of a closed fan.
+            // An open fan leaves the difference between its two end IDs.
+            balance[i] += i64::from(t[(k + 1) % 3]) - i64::from(t[(k + 2) % 3]);
+        }
+    }
+    for (i, n) in normals.iter_mut().enumerate() {
+        *n = if balance[i] != 0 || n.length_squared() <= 1e-12 { Vec3::from(m.normals[i]) } else { n.normalize() };
+    }
+    normals
+}
+
+#[test]
+fn water_normals_smooth_complete_fans_and_preserve_seam_gradients() {
+    use rustudio_core::terrain::{MaterialMesh, WATER};
+    let mut mesh = MaterialMesh {
+        material: WATER,
+        positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 0., -1.], [-2., 0., 0.], [0., 0., 1.]],
+        normals: vec![Vec3::X.to_array(); 5],
+        rand: vec![0; 5],
+        indices: vec![0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1],
+    };
+    assert_eq!(water_surface_normals(&mesh), [Vec3::Y, Vec3::X, Vec3::X, Vec3::X, Vec3::X]);
+    mesh.indices.truncate(9);
+    assert_eq!(water_surface_normals(&mesh), [Vec3::X; 5]);
+}
+
 /// One terrain water chunk's GPU buffer and bounds (None: no triangles, or
 /// out of memory).
 ///
@@ -2681,26 +2719,29 @@ impl Drop for WaterChunk {
 /// `terrain::chunk_water_mesh` produces) and writes them in world space
 /// without an extra drop or whole-map normalization.
 fn water_chunk_buffer(device: &wgpu::Device, m: &rustudio_core::terrain::MaterialMesh) -> Option<WaterChunk> {
+    let normals = water_surface_normals(m);
     let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
     let mut verts = Vec::with_capacity(m.indices.len());
-    // Per triangle: pack its three corners' random bytes and barycentric
-    // corner flags into the UVs (fs_water: x = 4*(r0 + 256*r1) + [c0],
-    // y = 4*r2 + [c1]).
+    // Studio projects three independent ripples per triangle. Each
+    // corner packs the projection axis and its cell's detiling byte.
     for t in m.indices.chunks_exact(3) {
-        let r = [t[0], t[1], t[2]].map(|i| m.rand.get(i as usize).copied().unwrap_or(0) as f32);
-        let base = glam::Vec2::new(4.0 * (r[0] + 256.0 * r[1]), 4.0 * r[2]);
-        let tri_uvs = [base + glam::Vec2::X, base + glam::Vec2::Y, base];
+        let [a, b, c] = [t[0], t[1], t[2]].map(|i| {
+            let axis = rustudio_core::terrain::studio_axis(normals[i as usize].to_array(), false);
+            let random = m.rand.get(i as usize).copied().unwrap_or(0);
+            f32::from(axis) + 32.0 * f32::from(random)
+        });
+        let tri_uvs = [[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]];
         for k in 0..3 {
             let idx = t[k] as usize;
             let p = m.positions[idx];
-            let n = m.normals[idx];
+            let n = normals[idx].to_array();
             lo = lo.min(Vec3::from(p));
             hi = hi.max(Vec3::from(p));
             verts.push(Vertex {
                 pos: p,
                 normal: n,
-                projection: [0.0; 4],
-                uv: tri_uvs[k].to_array(),
+                projection: [a, b, c, 1.0],
+                uv: tri_uvs[k],
                 color: [0.0; 4],
             });
         }
@@ -4789,6 +4830,7 @@ fn single_sample_shader(source: String) -> String {
 }
 
 pub struct Renderer {
+    water_clock: crate::water::WaterClock,
     /// The viewport's passes per sample count (`sample_slot`), each built
     /// on first use (`ensure_pipelines`): a frame needs the set for its
     /// quality level's samples (quality.rs `samples`: one a pixel up to
@@ -5056,6 +5098,7 @@ pub struct Renderer {
 
 #[derive(Default)]
 struct ExtraViewportTarget {
+    water_clock: crate::water::WaterClock,
     target: Option<Target>,
     texture_id: Option<egui::TextureId>,
     postfx_targets: Option<crate::postfx::PostFxTargets>,
@@ -6088,6 +6131,7 @@ impl Renderer {
             occlusion: crate::occlusion::OcclusionBuffer::new(),
             last_quiet_scan: Instant::now(),
             stats: RenderStats::default(),
+            water_clock: Default::default(),
             line_buf: Self::make_buf(
                 device,
                 "lines",
@@ -8469,6 +8513,7 @@ impl Renderer {
 
     fn swap_monitor_target(&mut self, slot: u64) {
         let entry = self.extra_viewports.entry(slot).or_default();
+        std::mem::swap(&mut self.water_clock, &mut entry.water_clock);
         std::mem::swap(&mut self.target, &mut entry.target);
         std::mem::swap(&mut self.texture_id, &mut entry.texture_id);
         self.postfx.swap_targets(&mut entry.postfx_targets);
@@ -8481,6 +8526,7 @@ impl Renderer {
     pub fn begin_extra_viewport(&mut self, device: &wgpu::Device, slot: u64) {
         let entry = self.extra_viewports.entry(slot).or_default();
         let scene = entry.scene.get_or_insert_with(|| ExtraViewportScene::new(device));
+        std::mem::swap(&mut self.water_clock, &mut entry.water_clock);
         std::mem::swap(&mut self.target, &mut entry.target);
         std::mem::swap(&mut self.texture_id, &mut entry.texture_id);
         self.postfx.swap_targets(&mut entry.postfx_targets);
@@ -8500,6 +8546,7 @@ impl Renderer {
     /// Restores the Main window's render target and 3D scene after rendering `slot`.
     pub fn end_extra_viewport(&mut self, slot: u64) {
         if let Some(entry) = self.extra_viewports.get_mut(&slot) {
+            std::mem::swap(&mut self.water_clock, &mut entry.water_clock);
             std::mem::swap(&mut self.target, &mut entry.target);
             std::mem::swap(&mut self.texture_id, &mut entry.texture_id);
             self.postfx.swap_targets(&mut entry.postfx_targets);
@@ -8770,6 +8817,7 @@ impl Renderer {
         size: [u32; 2],
         frame: &Frame,
     ) -> Option<egui::TextureId> {
+        let water_travel = self.water_clock.advance(frame.water);
         let svc_t0 = Instant::now();
         // (the last frame's post chain, had nobody recorded it)
         self.finish_frame(rs);
@@ -10623,7 +10671,7 @@ impl Renderer {
         // Collect visible streamed terrain water chunks (frustum + draw distance + occlusion).
         let wave_pad = Vec3::new(
             0.0,
-            frame.water.wave_size.max(0.0) * rustudio_core::mech::WATER_WAVE_AMPLITUDE,
+            2.0 * frame.water.wave_size.max(0.0),
             0.0,
         );
         let mut visible_water_chunks: Vec<(f32, &WaterChunk)> = self
@@ -11311,7 +11359,7 @@ impl Renderer {
         }
         drop(r_scope);
         if split {
-            let u = normal_viewport.water.uniforms(&frame.water, target.size);
+            let u = normal_viewport.water.uniforms(&frame.water, target.size, water_travel);
             queue.write_buffer(&normal_viewport.water.buf, 0, bytemuck::bytes_of(&u));
             encoder.copy_texture_to_texture(
                 target.hdr.as_image_copy(),
