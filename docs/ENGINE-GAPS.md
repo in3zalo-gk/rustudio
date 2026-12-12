@@ -385,8 +385,10 @@ not implemented.
    round 13); the Place A chapel's darkness comes mostly from this.
    **ForceField visual**: Studio draws the spawn bubble at 10 s in demo and
    control; rustudio draws none. Terrain editing from scripts (FillBlock …).
-2. **PathfindingService:CreatePath / Path:ComputeAsync / GetWaypoints** —
-   most NPC games.
+2. ~~PathfindingService:CreatePath / Path:ComputeAsync / GetWaypoints~~
+   work on persistent one-stud navigation tiles. Remaining Studio differences
+   include corner placement, slope boundaries and rebuild timing. See
+   [geometry parity](../checks/parity/geometry.md#pathfinding).
 3. **TextService:GetTextSize / GetTextBoundsAsync** — UI layout code.
 4. ~~GuiService.MenuOpened / MenuClosed with an in-game Esc menu~~ (round 13).
 5. ~~Gamepad input (GamepadConnected / Disconnected, gamepad KeyCodes)~~ (crates/rustudio-player/src/gamepad.rs).

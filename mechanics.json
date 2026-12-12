@@ -1927,6 +1927,13 @@
    "source": "BloomEffect.Threshold default (API dump)"
   },
   {
+   "name": "NavMaxSlopeDeg",
+   "group": "physics",
+   "value": 45.0,
+   "unit": "degrees",
+   "source": "Estimated from a one-stud climb across one stud of horizontal travel"
+  },
+  {
    "name": "ShapecastMaxSize",
    "group": "physics",
    "value": 512.0,
