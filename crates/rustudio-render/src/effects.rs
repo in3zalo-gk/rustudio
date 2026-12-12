@@ -1668,6 +1668,50 @@ struct TrailPoint {
 #[derive(Default)]
 struct TrailState {
     points: VecDeque<TrailPoint>,
+    stationary: Option<Box<(TrailKey, Vec<FxVertex>, Vec<u32>)>>,
+}
+
+// Only constant, untextured trails can ignore point ages. Lighting is
+// evaluated on the GPU, but FaceCamera builds the strip on the CPU.
+#[derive(PartialEq)]
+struct TrailKey {
+    head: (Vec3, Vec3),
+    camera: Option<(Vec3, Vec3, Vec3)>,
+    width: f32,
+    color: Vec3,
+    alpha: f32,
+    look: FxLook,
+}
+
+impl TrailKey {
+    fn new(c: &TrailCfg, head: (Vec3, Vec3), view: &View) -> Option<Self> {
+        if !c.enabled || c.texture.is_some() || view.check || !view.glass.is_empty() {
+            return None;
+        }
+        let width = c.width_scale.0.first()?.1;
+        let color = c.color.0.first()?.1;
+        let transparency = c.transparency.0.first()?.1;
+        if c.width_scale.0.iter().any(|k| k.1 != width)
+            || c.color.0.iter().any(|k| k.1 != color)
+            || c.transparency.0.iter().any(|k| k.1 != transparency)
+        {
+            return None;
+        }
+        // Even equal RGB endpoints can round differently at a half-byte
+        // boundary after interpolation. Keep evaluating those as usual.
+        let bytes = color.clamp(Vec3::ZERO, Vec3::ONE) * 255.0;
+        if (bytes.fract() - Vec3::splat(0.5)).abs().min_element() < 0.0001 {
+            return None;
+        }
+        Some(Self {
+            head,
+            camera: c.face_camera.then_some((view.pos, view.right, view.up)),
+            width,
+            color,
+            alpha: (1.0 - transparency).clamp(0.0, 1.0) * c.look.alpha,
+            look: c.look.gpu(false),
+        })
+    }
 }
 
 /// A NormalId as a unit vector: Right, Top, Back, Left, Bottom, Front.
@@ -2075,6 +2119,7 @@ enum Geom {
     CurveModulate(Vec<FxParticle>),
     /// A beam's kept strip (`Effects::kept`).
     Kept(Ref),
+    StationaryTrail(Ref),
 }
 
 /// A beam's strip kept from frame to frame: with the light and the glass on
@@ -2803,6 +2848,7 @@ fn age_t(c: &TrailCfg, age: f32) -> f32 {
 
 impl TrailState {
     fn step(&mut self, c: &TrailCfg, a: Vec3, b: Vec3, now: f64) {
+        let count = self.points.len();
         let mid = (a + b) * 0.5;
         if c.enabled {
             match self.points.back() {
@@ -2816,6 +2862,8 @@ impl TrailState {
                 None => self.points.push_back(TrailPoint { a, b, born: now, s: 0.0 }),
             }
         }
+        // Check additions separately. An expiration can restore the old count.
+        let added = self.points.len() != count;
         // (expired FX_TRAIL_AGE_LEAD early, as Studio's trails end short)
         let life = (c.life - mech::FX_TRAIL_AGE_LEAD).max(1e-3) as f64;
         while self.points.front().is_some_and(|p| now - p.born > life) {
@@ -2830,6 +2878,35 @@ impl TrailState {
                 self.points.pop_front();
             }
         }
+        if added || self.points.len() != count {
+            self.stationary = None;
+        }
+    }
+
+    fn draw_frame(&mut self, r: Ref, c: &TrailCfg, head: (Vec3, Vec3), view: &View, now: f64, tex: (TextureId, bool)) -> Option<Draw> {
+        // Avoid retaining strips while the head is laying down new points.
+        let key = if self.points.back().is_some_and(|p| p.born < now) {
+            TrailKey::new(c, head, view)
+        } else {
+            None
+        };
+        if let (Some(key), Some(strip)) = (&key, &self.stationary) {
+            if key == &strip.0 {
+                return Some(Draw {
+                    dist: view.effect_depth((head.0 + head.1) * 0.5, 0.0),
+                    order: 0, texture: tex.0, wrap: tex.1, source: r, geom: Geom::StationaryTrail(r),
+                });
+            }
+        }
+        self.stationary = None;
+        let mut draw = self.draw(c, Some(head), view, now, tex)?;
+        if let Some(key) = key {
+            if let Geom::Strip(v, i) = draw.geom {
+                self.stationary = Some(Box::new((key, v, i)));
+                draw.geom = Geom::StationaryTrail(r);
+            }
+        }
+        Some(draw)
     }
 
     fn draw(&self, c: &TrailCfg, head: Option<(Vec3, Vec3)>, view: &View, now: f64, tex: (TextureId, bool)) -> Option<Draw> {
@@ -2841,6 +2918,11 @@ impl TrailState {
             .collect();
         if let (Some((a, b)), true) = (head, c.enabled) {
             let s = self.points.back().map_or(0.0, |l| l.s + ((l.a + l.b) * 0.5 - (a + b) * 0.5).length());
+            // A stationary FaceCamera head already has a sampled row. Duplicating
+            // it gives the last row a zero tangent, twisting the tip by 90°.
+            if c.face_camera && pts.last().is_some_and(|p| p.0 + p.1 == a + b) {
+                pts.pop();
+            }
             pts.push((a, b, age_t(c, 0.0), s));
         }
         if pts.len() < 2 {
@@ -3330,6 +3412,7 @@ impl Effects {
                         // Trail:Clear (domains/world_misc.rs).
                         if let Some(t) = self.trails.get_mut(r) {
                             t.points.clear();
+                            t.stationary = None;
                         }
                         emits.remove(r);
                         fast_forwards.remove(r);
@@ -3616,7 +3699,7 @@ impl Effects {
                         live = true;
                     }
                     let Some(tex) = texture_id(&c.texture, &mut texture) else { continue };
-                    if let Some(mut dr) = st.draw(c, Some((x0.pos, x1.pos)), &view, now, tex) {
+                    if let Some(mut dr) = st.draw_frame(r, c, (x0.pos, x1.pos), &view, now, tex) {
                         dr.source = r;
                         dr.order = index * 4;
                         if dr.dist < mech::FX_MAX_DIST {
@@ -3884,6 +3967,11 @@ impl Effects {
                 Geom::CurveAdd(p) => out.push_curve_add(dr.texture, &p),
                 Geom::CurveCrazy(p) => out.push_curve_crazy(dr.texture, &p),
                 Geom::CurveModulate(p) => out.push_curve_modulate(dr.texture, &p),
+                Geom::StationaryTrail(r) => {
+                    if let Some(strip) = &self.trails[&r].stationary {
+                        out.push_strip(dr.texture, dr.wrap, &strip.1, &strip.2);
+                    }
+                }
                 Geom::Kept(r) => {
                     if let Some(k) = self.kept.get(&r) {
                         out.push_strip(dr.texture, dr.wrap, &k.vertices, &k.indices);
@@ -4070,7 +4158,7 @@ mod tests {
 
     #[test]
     fn trail_lays_points_and_expires() {
-        let c = TrailCfg {
+        let mut c = TrailCfg {
             enabled: true,
             a0: None,
             a1: None,
@@ -4095,9 +4183,47 @@ mod tests {
         let s: Vec<f32> = st.points.iter().map(|p| p.s).collect();
         assert!(s.windows(2).all(|w| (w[1] - w[0] - 0.5).abs() < 1e-4), "{s:?}");
         assert!(s.last().unwrap() - s[0] <= 3.0 + 1e-4);
+        // A closer live head sets the entire trail's depth key.
+        let cam = Camera::default();
+        let light = SceneLight::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let view = View::new(&cam, rect, &light, &[], false, Vec::new());
+        let head = view.pos + view.forward * 3.0;
+        let draw = st.draw(&c, Some((head + Vec3::Y, head - Vec3::Y)), &view, 1.0, (TextureId::User(1), true)).unwrap();
+        assert!((draw.dist - 2.9).abs() < 1e-4);
+        c.face_camera = true;
+        let end = st.points.back().unwrap();
+        let stopped = st.draw(&c, Some((end.a, end.b)), &view, 1.0, (TextureId::User(1), true)).unwrap();
+        let Geom::Strip(vertices, _) = stopped.geom else { panic!("expected trail strip") };
+        assert_eq!(vertices.len(), st.points.len() * 2);
+        let tip = &vertices[vertices.len() - 2..];
+        assert!((tip[0].pos[0] - tip[1].pos[0]).abs() < 1e-5, "tip must stay perpendicular to travel");
+        // Stationary geometry must agree byte-for-byte with a fresh strip,
+        // even when the head moves less than MinLength or the camera rotates.
+        let tex = (TextureId::default(), false);
+        let r = Ref::new();
+        let head = (end.a, end.b);
+        let moved = (head.0 + Vec3::Z * 0.1, head.1 + Vec3::Z * 0.1);
+        let other = Camera { pos: cam.pos + Vec3::Y * 5.0, yaw: cam.yaw + 0.1, ..cam };
+        let other_view = View::new(&other, rect, &light, &[], false, Vec::new());
+        for (pos, v) in [(head, &view), (head, &view), (moved, &view), (moved, &other_view)] {
+            let cached = st.draw_frame(r, &c, pos, v, 1.01, tex).unwrap();
+            let fresh = st.draw(&c, Some(pos), v, 1.01, tex).unwrap();
+            assert_eq!(cached.dist, fresh.dist);
+            let Geom::Strip(vertices, indices) = fresh.geom else { panic!() };
+            let strip = st.stationary.as_ref().unwrap();
+            assert_eq!(bytemuck::cast_slice::<_, u8>(&vertices), bytemuck::cast_slice::<_, u8>(&strip.1));
+            assert_eq!(indices, strip.2);
+        }
+        c.transparency.0.push((1.0, 1.0, 0.0));
+        assert!(matches!(st.draw_frame(r, &c, head, &view, 1.02, tex).unwrap().geom, Geom::Strip(..)));
+        c.transparency.0.pop();
+        st.draw_frame(r, &c, head, &view, 1.03, tex).unwrap();
+        assert!(st.stationary.is_some());
         // A second later, all gone.
         st.step(&c, Vec3::new(4.75, 1.0, 0.0), Vec3::new(4.75, -1.0, 0.0), 2.5);
         assert_eq!(st.points.len(), 0);
+        assert!(st.stationary.is_none());
     }
 
     #[test]
