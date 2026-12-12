@@ -155,6 +155,11 @@ pub const LIGHT_INTENSITY: f32 = 1.06; // local light = Color² × Brightness ×
 pub const LIGHT_MAX_RANGE: f32 = 120.0; // Range setters clamp to [0, 120]: SpotLight, PointLight/SurfaceLight
 pub const LIGHT_MAX_ANGLE: f32 = 180.0; // SpotLight.Angle and SurfaceLight.Angle clamp to [0, 180]
 pub const TONE_CURVE_DEFAULT: [f32; 5] = [0.3, 0.4, 0.38, 0.12, 1.0]; // Studio Default tone curve a..e, display-referred (no sqrt after); shared by postfx.wgsl apply_tonemap and world_gui
+/// Fixed reversed-Z depth emitted by Studio 0.750's Vulkan CloudsComp*FS variants.
+pub const CLOUD_COMPOSITE_DEPTH: f32 = 1e-7;
+/// Legacy fog uniforms in Studio 0.750, independent of the stored Lighting properties.
+pub const FOG_END_MAX: f32 = 100_000.0;
+pub const FOG_MIN_SPAN: f32 = 0.1;
 pub const SHADOW_CASTER_MIN_ALPHA: f32 = 0.252; // Sun shadow casters discard where texture alpha × part alpha < this (Transparency up to 0.748 casts)
 pub const CLOCK_TIME_MAX: f32 = 24.0; // ClockTime: clamp to [0, 24], × 3600, truncated to whole seconds, stored as µs (× 1 000 000)
 pub const SECONDS_PER_HOUR: f32 = 3600.0;

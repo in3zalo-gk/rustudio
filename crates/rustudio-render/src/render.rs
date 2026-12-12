@@ -31,7 +31,7 @@ const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgb10a2Unorm;
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// ...and the post pass writes display values (gamma 2.0) here.
 const DISPLAY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// EVSM moments of the local light shadow maps (Studio's warps of 5.54 keep
 /// e^(2·5.54) under half float's 65504).
 const LSHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -1852,6 +1852,60 @@ mod cull_tests {
         r.finish_frame(rs);
         crate::render_thread::wait();
         r.stats.clone()
+    }
+
+    #[test]
+    fn clouds_depth_test_matches_studio_composite() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if rustudio_core::assets::resolve("rbxasset://sky/clouds.dds", None).is_none() {
+            eprintln!("no Studio cloud textures, skipped");
+            return;
+        }
+        let Some((mut r, rs, block)) = setup() else { return };
+        // The scene uses reversed Z = near / view depth. With near 0.1,
+        // Studio’s 1e-7 cloud depth falls between these two opaque targets.
+        let mut cam = crate::camera::Camera::default();
+        cam.pos = Vec3::Y * 6000.0;
+        cam.pitch = 1.5;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(96.0, 96.0));
+        let doc = rustudio_core::doc::Document::new_place();
+        let irr = [Vec3::splat(0.5); 6];
+        let fl = crate::lighting::globals(&doc, &cam, rect, 0, false, &irr, &irr);
+        let ceiling = Ref::new();
+        let mut red = |distance: f32, tint: f32| {
+            let pos = cam.pos + cam.forward() * distance;
+            r.set_item(ceiling, vec![part(block, MeshKind::Block, pos, Vec3::new(distance * 0.4, 10.0, distance * 0.4))]);
+            let frame = Frame {
+                globals: fl.globals,
+                postfx: Default::default(),
+                quality: None,
+                cull_view_proj: cam.view_proj(rect),
+                fov_y: cam.fov_deg.to_radians(),
+                lights: &[],
+                shadows: false,
+                immediate_shadows: true,
+                sun_cascades: crate::sun_shadow::cascades(cam.pos, cam.forward(), [0.5, 0.5], fl.sun, 0.2),
+                lines: &[],
+                sky: true,
+                water: Default::default(),
+                clouds: Some(crate::clouds::CloudsLook {
+                    cover: 1.0, density: 0.15, color: [tint, 0.0, 0.0], wind: Vec3::ZERO, fog: [0.0; 4],
+                }),
+                probe: None,
+                wireframe: false,
+            };
+            // Keep this independent of the normal 100,000-stud visibility limit.
+            let off = CullOff { distance: true, ..Default::default() };
+            r.render_with_culling(&rs, [96, 96], &frame, None, off);
+            r.finish_frame(&rs);
+            assert_eq!(r.stats.drawn_instances, 1, "ceiling at {distance} was culled");
+            let (_, _, pixels) = r.read_frame(&rs).expect("cloud scene");
+            pixels[(48 * 96 + 48) * 4] as i32
+        };
+        // Vary just the cloud tint to isolate the cloud contribution from
+        // shading and fog on the ceiling itself.
+        let [near, far] = [900_000.0, 1_100_000.0].map(|d| red(d, 1.0) - red(d, 0.0));
+        assert!(near.abs() <= 2 && far > 30, "{near}, {far}");
     }
 
     #[test]
@@ -5012,7 +5066,7 @@ fn supports_two_samples(rs: &egui_wgpu::RenderState) -> bool {
 
 /// Single-sample textures take a mip level in place of the sample index.
 /// Depth readers that already use index zero need only the type change.
-fn single_sample_shader(source: String) -> String {
+pub(crate) fn single_sample_shader(source: String) -> String {
     source
         .replace("texture_depth_multisampled_2d", "texture_depth_2d")
         .replace("texture_multisampled_2d<f32>", "texture_2d<f32>")
@@ -5145,7 +5199,7 @@ pub struct Renderer {
     shadow_globals_bg: wgpu::BindGroup,
     globals_layout: wgpu::BindGroupLayout,
     /// The reduced binding set's clouds globals: the uniforms and the sky
-    /// alone (bindings 0, 2, 3), so the clouds' 8 textures fit in 16.
+    /// alone (bindings 0, 2, 3), so the clouds' 6 textures fit in 16.
     sky_globals: Option<(wgpu::BindGroupLayout, wgpu::BindGroup)>,
     lights_buf: wgpu::Buffer,
     /// The local lights listed per world cell (light_cells.rs), and this
@@ -9199,7 +9253,13 @@ impl Renderer {
         let focal = size[1] as f32 * 0.5 / tan_half_fov.max(1e-3);
         let lod_px = frame.quality.map_or(rustudio_core::mech::LOD_MIN_PX, |p| p.lod_radius_pixels(size[1]));
         let lod_k = if off.lod { 0.0 } else { lod_px / focal };
-        let draw_distance = if off.distance { f32::INFINITY } else { frame.quality.map_or(f32::INFINITY, |p| p.distance()) };
+        // Manual detail still has the highest Studio quality level's draw limit.
+        // The diagnostic override bypasses it for the cloud depth probe.
+        let draw_distance = if off.distance {
+            f32::INFINITY
+        } else {
+            frame.quality.unwrap_or_else(|| crate::quality::Profile::at(21)).distance()
+        };
 
         if !off.occlusion && !frame.wireframe {
             let _occ_scope = rustudio_core::bench::scope("r_occlusion");
@@ -9284,7 +9344,7 @@ impl Renderer {
                             0u8
                         } else if occ == crate::occlusion::Visibility::Visible
                             && box_inside_rel(&planes, cam, clo, chi)
-                            && (frame.quality.is_none() || {
+                            && (!draw_distance.is_finite() || {
                                 let far = (cam - clo).abs().max((cam - chi).abs());
                                 far.length_squared() <= draw_dist_sq
                             })
@@ -9334,7 +9394,7 @@ impl Renderer {
                     continue;
                 }
                 let straddles_frustum = !box_inside_rel(&planes, cam, b.lo, b.hi);
-                let straddles_dist = frame.quality.is_some() && {
+                let straddles_dist = draw_distance.is_finite() && {
                     let far = (cam - b.lo).abs().max((cam - b.hi).abs());
                     far.length_squared() > draw_dist_sq
                 };
@@ -9361,12 +9421,9 @@ impl Renderer {
                         let rad = self.st.radii[slot as usize];
                         if straddles_frustum && !sphere_visible_rel(&planes, cam, centre, rad) {
                             keep = false;
-                        } else if straddles_dist {
-                            let limit = draw_distance + rad;
-                            if (centre - cam).length_squared() > limit * limit {
-                                keep = false;
-                                stats.lod_skipped += 1;
-                            }
+                        } else if straddles_dist && mesh_lod_view.distance_squared(raw) > draw_dist_sq {
+                            keep = false;
+                            stats.lod_skipped += 1;
                         }
                     }
                     if keep && per_inst_occ {
@@ -9542,7 +9599,11 @@ impl Renderer {
                     && (b_flags & 2) == 0
                     && d.material != 5.0
                     && self.occlusion.is_occluded(d.xf.pos - Vec3::splat(rad), d.xf.pos + Vec3::splat(rad));
-                if !in_view || occluded_draw || dist - rad > draw_distance || rad < lod_k * (dist - rad).max(0.0) {
+                // Match the static batch's nearest box distance at the draw
+                // boundary, including broad, thin Parts that face the camera.
+                let beyond_limit = dist > draw_distance && (dist - rad > draw_distance
+                    || mesh_lod_view.distance_squared(&to_raw(d, item.bias)) > draw_dist_sq);
+                if !in_view || occluded_draw || beyond_limit || rad < lod_k * (dist - rad).max(0.0) {
                     stats.lod_skipped += usize::from(in_view && !occluded_draw);
                     let pass = pass_of(d);
                     if any_shadow && d.cast_shadow && matches!(pass, Some(Pass::Opaque | Pass::Cutout)) {
@@ -9989,7 +10050,6 @@ impl Renderer {
                             globals_layout,
                             &src,
                             SCENE_FORMAT,
-                            DEPTH_FORMAT,
                             samples,
                         )
                     })
@@ -10920,7 +10980,7 @@ impl Renderer {
                     return None;
                 }
                 let dist = box_distance(cam, lo, hi);
-                if (frame.quality.is_some() && dist > draw_distance)
+                if dist > draw_distance
                     || self.occlusion.is_occluded(lo, hi)
                 {
                     return None;
@@ -11436,7 +11496,7 @@ impl Renderer {
                             if !box_visible_rel(&planes, cam, c.lo, c.hi) {
                                 continue;
                             }
-                            if frame.quality.is_some() && box_distance(cam, c.lo, c.hi) > draw_distance {
+                            if box_distance(cam, c.lo, c.hi) > draw_distance {
                                 continue;
                             }
                             let tris = c.count.min(*seq_cap) / 3;
@@ -11547,7 +11607,7 @@ impl Renderer {
                                 return None;
                             }
                             let dist = box_distance(cam, c.lo, c.hi);
-                            if (frame.quality.is_some() && dist > draw_distance)
+                            if dist > draw_distance
                                 || self.occlusion.is_occluded(c.lo, c.hi)
                             {
                                 return None;
@@ -11579,7 +11639,7 @@ impl Renderer {
                                 return None;
                             }
                             let dist = box_distance(cam, c.lo, c.hi);
-                            if (frame.quality.is_some() && dist > draw_distance)
+                            if dist > draw_distance
                                 || dist >= rustudio_core::mech::GRASS_RADIUS * grass_radius_scale
                                 || self.occlusion.is_occluded(c.lo, c.hi)
                             {
@@ -14455,10 +14515,7 @@ mod gles_shader_tests {
                 shader_source(true, true, gles_ver >= 320, false)
                     .replace("const VIEWPORT_SAMPLES: i32 = 4;", "const VIEWPORT_SAMPLES: i32 = 1;"),
             );
-            let clouds_src = crate::gpu_caps::gl_shader(
-                &format!("{base}\n{}", include_str!("clouds.wgsl"))
-                    .replace("texture_depth_multisampled_2d", "texture_depth_2d"),
-            );
+            let clouds_src = crate::gpu_caps::gl_shader(&single_sample_shader(crate::clouds::shader(&base)));
             for (stage, entry) in [
                 (naga::ShaderStage::Vertex, "vs_clouds"),
                 (naga::ShaderStage::Fragment, "fs_clouds_bsm"),

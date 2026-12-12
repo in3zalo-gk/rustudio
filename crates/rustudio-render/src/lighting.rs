@@ -373,6 +373,24 @@ pub fn clock_hours(clock: Option<Variant>, time_of_day: Option<Variant>) -> f32 
         .unwrap_or(mech::CLOCK_TIME)
 }
 
+/// Studio 0.750 clamps these at render time, leaving the Lighting properties
+/// intact. Clamp the end first so even a very large start leaves a finite span.
+pub(crate) fn legacy_fog_range(d: &Document, lighting: Option<Ref>) -> (f32, f32) {
+    let get = |name: &str| f32_of(override_prop(name).or_else(|| lighting.and_then(|l| d.visual_prop(l, name))));
+    let end = get("FogEnd").unwrap_or(mech::FOG_END_MAX).min(mech::FOG_END_MAX);
+    let start = get("FogStart").unwrap_or(0.0).max(0.0).min(end - mech::FOG_MIN_SPAN);
+    (start, end)
+}
+
+/// AdvSky and its fog both require an explicit Sky alongside the Atmosphere.
+pub(crate) fn active_atmosphere(d: &Document, lighting: Option<Ref>) -> Option<Atmos> {
+    if override_flag("noatmos") {
+        return None;
+    }
+    sky_child(d, lighting?)?;
+    atmosphere(d)
+}
+
 pub fn globals(
     d: &Document,
     cam: &Camera,
@@ -462,25 +480,21 @@ pub fn globals(
     }
     let saved_tech = saved_technology(d);
     let no_tone = no_tone || fx.retro;
-    let fog_start = f32_of(get("FogStart")).unwrap_or(0.0);
-    let fog_end = f32_of(get("FogEnd")).unwrap_or(100_000.0);
     let fog_color = sq(color_of(get("FogColor")).unwrap_or([192, 192, 192]));
     // With an Atmosphere, Lighting's FogStart / FogEnd don't apply (Roblox
     // docs): objects fade into the sky behind them, e^(−k·d) (fog.z 3,
     // exp2 form as Studio's FogParams). Only with a Sky too: Studio's
     // Atmosphere sky/haze and fog only activate
     // when Lighting has both an Atmosphere and a Sky.
-    let has_sky = lighting.and_then(|l| sky_child(d, l)).is_some();
-    let atmos = if override_flag("noatmos") || !has_sky { None } else { atmosphere(d) };
+    let atmos = active_atmosphere(d, lighting);
     let fog = match atmos {
         Some(a) if a.fog_k > 0.0 => [0.0, a.fog_k / std::f32::consts::LN_2, 3.0, day],
         Some(_) => [0.0, 1e9, 0.0, day],
-        None => [
-            fog_start,
-            fog_end,
-            if fog_end < 99_999.0 { 1.0 } else { 0.0 },
-            day,
-        ],
+        None => {
+            let (start, end) = legacy_fog_range(d, lighting);
+            // The default 100,000-stud end still fogs distant surfaces.
+            [start, end, 1.0, day]
+        }
     };
     // AdvSky's 6-axis irradiance stays in the source sky frame and is never
     // dimmed by time-of-day sky levels (AdvSkyLinearFS multiplies raw
