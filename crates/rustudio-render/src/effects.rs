@@ -860,7 +860,7 @@ fn emitter_cfg(d: &Document, r: Ref) -> EmitterCfg {
         flip_mode: enum_u32(d.prop(r, "FlipbookMode")).unwrap_or(0),
         flip_fps: range(d.prop(r, "FlipbookFramerate"), 1.0),
         flip_random_start: flag(d, r, "FlipbookStartRandom", false),
-        flip_blend: flag(d, r, "FlipbookBlendFrames", false),
+        flip_blend: flag(d, r, "FlipbookBlendFrames", true),
         orientation: enum_u32(d.prop(r, "Orientation")).unwrap_or(0),
         zoffset: num(d, r, "ZOffset", 0.0),
         look: look(d, r),
@@ -2588,7 +2588,7 @@ fn particles_build(
                 // [0, 62/63], deterministic hashed frame per tick, with optional
                 // FlipbookBlendFrames interpolation to tick + 1.
                 3 => {
-                    let phase = (xorshift32(p.seed.wrapping_add(0x5555_5555)) % 63) as f32 / 63.0;
+                    let phase = (xorshift32(p.seed.wrapping_add(0x5555_5555)) % 63) as f32 * (1.0 / 63.0);
                     let x = (base + phase).max(0.0);
                     let step = x.floor() as u32;
                     let key = (p.seed << 16).wrapping_add(step);
@@ -4503,6 +4503,23 @@ mod tests {
     }
 
     #[test]
+    fn flipbook_defaults_and_explicit_disable_follow_studio_play() {
+        use rbx_dom_weak::InstanceBuilder;
+
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let fresh = d.dom.insert(ws, InstanceBuilder::new("ParticleEmitter"));
+        let c = emitter_cfg(&d, fresh);
+        assert!(c.flip_blend);
+        assert!(!c.flip_random_start);
+        assert_eq!(c.flip_fps, (1.0, 1.0));
+        assert_eq!(c.grid, (1, 1));
+        assert_eq!(c.flip_mode, 0);
+        let step = d.dom.insert(ws, InstanceBuilder::new("ParticleEmitter").with_property("FlipbookBlendFrames", false));
+        assert!(!emitter_cfg(&d, step).flip_blend);
+    }
+
+    #[test]
     fn flipbook_oneshot_pingpong_and_random_match_studio() {
         let cam = Camera { pos: Vec3::new(0.0, 0.0, 10.0), ..Camera::default() };
         let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
@@ -4556,6 +4573,15 @@ mod tests {
         c.flip_blend = false;
         let seq: Vec<u32> = (0..6).map(|k| sample(&c, (k as f32 + 0.5) / 4.0, 0.0).0).collect();
         assert_eq!(seq, vec![0, 1, 2, 3, 2, 1]);
+
+        // Loop wraps even with a randomized start. On the reflected leg
+        // PingPong retains forward UV indices and reverses the blend weight.
+        c.flip_blend = true;
+        c.flip_mode = 0;
+        assert_eq!(sample(&c, 0.1875, 3.0), (3, 0, 0.75));
+        c.flip_mode = 2;
+        assert_eq!(sample(&c, 0.1875, 3.0), (2, 3, 0.25));
+        assert_eq!(sample(&c, 0.75, 3.0), (0, 1, 0.0));
 
         // Random (blend=true): produces non-zero blend fraction between hashed frames.
         c.flip_mode = 3;
