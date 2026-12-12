@@ -4226,10 +4226,14 @@ fn fs_ssao(in: PostOut) -> @location(0) vec4<f32> {
     let dx = select(right, left, abs(left.z) < abs(right.z));
     let dy = select(down, up, abs(up.z) < abs(down.z));
     let normal = normalize(cross(dy, dx));
+    // Studio 0.750 HbaoNormalBiasFS offsets only the hemisphere origin.
+    // Two AO texels in view space at this depth (g.ssao.y = cot(fov/2)/2).
+    // Keep the original depth for the bilateral blur and edge tests.
+    let origin = p + normal * (2.0 * -p.z / (dims.y * g.ssao.y));
     let pixel = vec2<u32>(in.pos.xy);
     let jitter = fract(f32((pixel.y - pixel.x) & 3u) * 0.25)
         + fract(fract(dot(in.uv * 0.5, vec2<f32>(0.06711056, 0.00583715))) * 52.9829189) * 0.5;
-    let radial = max(4.0 / max(dot(p,p), 1e-8), 21.0) * 0.125;
+    let radial = max(4.0 / max(dot(origin, origin), 1e-8), 21.0) * 0.125;
     var occlusion = 0.0;
     for (var direction = 0u; direction < 4u; direction += 1u) {
         let angle = (jitter - 0.25 + f32(direction)) * 1.57079632679;
@@ -4237,7 +4241,7 @@ fn fs_ssao(in: PostOut) -> @location(0) vec4<f32> {
         for (var step = 0u; step < 7u; step += 1u) {
             let radius = max((jitter - 0.25 + f32(step)) * radial, f32(min(step + 1u, 2u)));
             let uv = clamp(in.uv + axis * radius, texel * 0.5, vec2<f32>(1.0) - texel * 0.5);
-            let delta = ssao_point(uv) - p;
+            let delta = ssao_point(uv) - origin;
             let len2 = dot(delta, delta);
             let cosine = dot(normal, delta) * inverseSqrt(max(len2, 1e-8));
             occlusion += max(1.0 - len2 * 0.0625, 0.0) * select(0.0, clamp(cosine, 0.0, 1.0), cosine > 0.18);
