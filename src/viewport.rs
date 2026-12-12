@@ -18,6 +18,19 @@ pub const AXIS_COLORS: [Color32; 3] = [
     Color32::from_rgb(98, 204, 92),
     Color32::from_rgb(66, 136, 240),
 ];
+pub(crate) fn gizmo_size() -> f32 {
+    crate::studio_settings::gizmo_factor("GizmoSizePercent")
+}
+
+pub(crate) fn gizmo_thickness() -> f32 {
+    crate::studio_settings::gizmo_factor("GizmoThicknessPercent")
+}
+
+pub(crate) fn gizmo_color(axis: usize) -> Color32 {
+    let prop = ["GizmoXColor", "GizmoYColor", "GizmoZColor"][axis];
+    crate::studio_settings::color("Studio", prop, AXIS_COLORS[axis])
+}
+
 const HOVER_COLOR: Color32 = Color32::from_rgb(255, 214, 92);
 
 fn selection_sig(sel: &[Ref]) -> (usize, u64) {
@@ -192,7 +205,7 @@ fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 /// arrowhead extending past `b`). Rejects points behind `a` so arrows never
 /// bleed inward into the part's center free-drag zone, uses a tight perpendicular
 /// radius on the 6 px shaft, and keeps a generous grab radius on the arrowhead.
-fn move_handle_hit(a: Pos2, b: Pos2, p: Pos2, shaft_hit_px: f32, head_hit_px: f32) -> Option<f32> {
+fn move_handle_hit(a: Pos2, b: Pos2, p: Pos2, head_length: f32, shaft_hit_px: f32, head_hit_px: f32) -> Option<f32> {
     let ab = b - a;
     let len = ab.length();
     if len < 1e-3 {
@@ -204,7 +217,7 @@ fn move_handle_hit(a: Pos2, b: Pos2, p: Pos2, shaft_hit_px: f32, head_hit_px: f3
     if along < 0.0 {
         return None;
     }
-    let head_tip = b + dir * 24.0;
+    let head_tip = b + dir * head_length;
     let head_d = dist_to_segment(p, b, head_tip);
     if head_d < head_hit_px {
         let perp = (rel - dir * along).length();
@@ -928,7 +941,7 @@ impl Editor {
         let cam_fwd = self.game.cam.forward();
         let origin_rel = (origin.as_dvec3() - cam_pos_d).as_vec3();
         let depth_of = |pt_rel: Vec3| pt_rel.dot(cam_fwd);
-        let wpp = self.game.cam.world_per_px(rect, origin);
+        let wpp = self.game.cam.world_per_px(rect, origin) * gizmo_size();
         let bbox_move = tool == Tool::Move
             && crate::studio_settings::flag("Studio", "Use Bounding Box Move Handles", false);
         for axis in 0..3 {
@@ -1005,6 +1018,8 @@ impl Editor {
         let touch = cfg!(any(target_os = "android", target_os = "ios"))
             || rustudio_core::rustudio_settings::mobile_ui()
             || rustudio_core::rustudio_settings::touch_device();
+        let size = gizmo_size();
+        let thickness = gizmo_thickness();
         let hit_px = if touch {
             mech::GIZMO_HIT_PX.max(43.2)
         } else {
@@ -1013,7 +1028,7 @@ impl Editor {
         // Center free-drag deadzone: clicking near the pivot/middle of a
         // selected part takes precedence for free-dragging instead of grabbing
         // foreshortened Move arrows or edge-on Rotate rings.
-        let center_deadzone = if touch { 28.0 } else { 22.0 };
+        let center_deadzone = if touch { 28.0 } else { 22.0 } * size.min(1.0);
         let in_center_zone = self.has_selected_parts()
             && self
                 .gizmo_frame()
@@ -1036,15 +1051,15 @@ impl Editor {
             let (d, direct) = match h.tool {
                 Tool::Scale => {
                     let raw = (pts[1] - p).length();
-                    let dist = raw - scale_bonus;
-                    (if dist < hit_px { Some(dist) } else { None }, raw <= 15.0)
+                    let dist = raw - scale_bonus - 14.0 * (size - 1.0);
+                    (if dist < hit_px { Some(dist) } else { None }, raw <= 15.0 * size)
                 }
                 Tool::Move => {
                     if in_center_zone {
                         (None, false)
                     } else {
-                        let hit = move_handle_hit(pts[0], pts[1], p, shaft_hit_px, hit_px);
-                        let direct = move_handle_hit(pts[0], pts[1], p, 6.0, 14.0).is_some();
+                        let hit = move_handle_hit(pts[0], pts[1], p, 24.0 * size, shaft_hit_px * thickness.max(1.0), hit_px.max(14.0 * size));
+                        let direct = move_handle_hit(pts[0], pts[1], p, 24.0 * size, 6.0 * thickness, 14.0 * size).is_some();
                         (hit, direct)
                     }
                 }
@@ -1056,7 +1071,7 @@ impl Editor {
                             .windows(2)
                             .map(|w| dist_to_segment(p, w[0], w[1]))
                             .fold(f32::MAX, f32::min);
-                        (if dist < hit_px { Some(dist) } else { None }, dist <= 6.0)
+                        (if dist < hit_px { Some(dist) } else { None }, dist <= 6.0 * thickness)
                     }
                 }
                 _ => {
@@ -1103,7 +1118,7 @@ impl Editor {
             let hit = (ray.origin - origin) + ray.dir * t;
             hit.dot(v).atan2(hit.dot(u))
         } else {
-            let radius = mech::GIZMO_RING_PX * self.game.cam.world_per_px(rect, origin);
+            let radius = mech::GIZMO_RING_PX * gizmo_size() * self.game.cam.world_per_px(rect, origin);
             let origin_rel = (origin.as_dvec3() - self.game.cam.pos_d()).as_vec3();
             (0..96)
                 .filter_map(|i| {
@@ -4365,6 +4380,8 @@ impl Editor {
                 d.handle == h || d.extra.as_ref().is_some_and(|e| e.handle == h)
             })
         };
+        let size = gizmo_size();
+        let thickness = gizmo_thickness();
         for (h, pts) in handles.iter().filter(|_| !self.clean_view) {
             if !dual_drag_active
                 && (moving.is_some_and(|(mh, ..)| mh != *h) || rotating.is_some_and(|(rh, ..)| rh != *h))
@@ -4383,22 +4400,22 @@ impl Editor {
             let c = if active {
                 active_dragger_color
             } else {
-                AXIS_COLORS[h.axis]
+                gizmo_color(h.axis)
             };
             match h.tool {
                 Tool::Move => {
-                    painter.line_segment([pts[0], pts[1]], Stroke::new(6.0, c));
+                    painter.line_segment([pts[0], pts[1]], Stroke::new(6.0 * thickness, c));
                     let d = (pts[1] - pts[0]).normalized();
                     let n = Vec2::new(-d.y, d.x);
                     painter.add(egui::Shape::convex_polygon(
-                        vec![pts[1] + d * 24.0, pts[1] + n * 12.0, pts[1] - n * 12.0],
+                        vec![pts[1] + d * (24.0 * size), pts[1] + n * (12.0 * size), pts[1] - n * (12.0 * size)],
                         c,
                         Stroke::NONE,
                     ));
                 }
                 Tool::Scale => {
-                    painter.line_segment([pts[0], pts[1]], Stroke::new(4.0, c));
-                    painter.circle_filled(pts[1], 14.0, c);
+                    painter.line_segment([pts[0], pts[1]], Stroke::new(4.0 * thickness, c));
+                    painter.circle_filled(pts[1], 14.0 * size, c);
                 }
                 Tool::Rotate => {
                     let matched_rot = [rotating, rotating_extra]
@@ -4432,7 +4449,7 @@ impl Editor {
                     }
                     painter.add(egui::Shape::line(
                         pts.clone(),
-                        Stroke::new(if active || matched_rot.is_some() { 6.5 } else { 5.0 }, c),
+                        Stroke::new(thickness * if active || matched_rot.is_some() { 6.5 } else { 5.0 }, c),
                     ));
                 }
                 Tool::Select | Tool::None | Tool::Transform | Tool::Lock => {}
@@ -4464,7 +4481,7 @@ impl Editor {
                     continue;
                 }
                 let (rh, origin, axes, start_angle, amount_deg) = rot_info;
-                let radius = mech::GIZMO_RING_PX * self.game.cam.world_per_px(rect, origin);
+                let radius = mech::GIZMO_RING_PX * gizmo_size() * self.game.cam.world_per_px(rect, origin);
                 let u = axes.col((rh.axis + 1) % 3);
                 let v = axes.col((rh.axis + 2) % 3);
                 let cur_angle = start_angle + amount_deg.to_radians();
@@ -4667,7 +4684,7 @@ impl Editor {
         let Some((minor_deg, major_deg)) = rotate_tick_step(inc_deg) else {
             return;
         };
-        let radius = mech::GIZMO_RING_PX * self.game.cam.world_per_px(rect, origin);
+        let radius = mech::GIZMO_RING_PX * gizmo_size() * self.game.cam.world_per_px(rect, origin);
         let u = axes.col((axis + 1) % 3);
         let v = axes.col((axis + 2) % 3);
         let count = (360.0 / minor_deg).round().max(1.0) as usize;
@@ -4722,7 +4739,7 @@ impl Editor {
         inc_deg: f32,
         color: Color32,
     ) {
-        let radius = mech::GIZMO_RING_PX * self.game.cam.world_per_px(rect, origin);
+        let radius = mech::GIZMO_RING_PX * gizmo_size() * self.game.cam.world_per_px(rect, origin);
         let u = axes.col((axis + 1) % 3);
         let v = axes.col((axis + 2) % 3);
         let p = painter.with_clip_rect(rect);
@@ -7766,6 +7783,46 @@ pub(crate) mod gizmo_tests {
         ed.update_drag_with_modifiers(rect, p_far, false, false, false);
         let (s_rel, _) = part_size_pos(ed, r);
         assert!((s_rel - s_clamped).length() < 1e-3, "releasing Alt with collisions reset size: {s_rel:?} vs {s_clamped:?}");
+    }
+
+    #[test]
+    fn custom_transform_gizmos_follow_settings() {
+        // Isolate global settings from other viewport tests running in parallel.
+        const CHILD: &str = "RUSTUDIO_TEST_CUSTOM_GIZMOS";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("custom_transform_gizmos_follow_settings")
+                .env(CHILD, "1")
+                .env_remove("RUSTUDIO_STUDIO_SETTINGS")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        use crate::studio_settings::{set, Val};
+        let (mut app, _, rect) = scale_test_editor(Vec3::splat(2.0), Vec3::Y * 4.0);
+        let ed = &mut app.ed;
+        assert_eq!(gizmo_size(), 1.0);
+        assert_eq!(gizmo_thickness(), 1.0);
+        assert_eq!([gizmo_color(0), gizmo_color(1), gizmo_color(2)], AXIS_COLORS);
+        set("Studio", "GizmoXColor", Val::Color([1.0, 0.0, 1.0]));
+        assert_eq!(gizmo_color(0), Color32::from_rgb(255, 0, 255));
+        assert_eq!(gizmo_color(1), AXIS_COLORS[1]);
+        set("Studio", "GizmoThicknessPercent", Val::Num(150.0));
+        assert_eq!(gizmo_thickness(), 1.5);
+        for tool in [Tool::Move, Tool::Scale, Tool::Rotate] {
+            ed.tool = tool;
+            let axis = if tool == Tool::Rotate { 2 } else { 0 };
+            let points = |size| {
+                set("Studio", "GizmoSizePercent", Val::Num(size));
+                ed.handles(rect).into_iter().find(|(h, _)| h.axis == axis && h.sign > 0.0).unwrap()
+            };
+            let (_, normal) = points(100.0);
+            let (handle, big) = points(200.0);
+            let span = |pts: &[Pos2]| (pts[0] - pts[1]).length();
+            assert!((span(&big) / span(&normal) - 2.0).abs() < 0.01);
+            let tip = if tool == Tool::Move { big[1] + Vec2::X * 47.0 } else { big[1] };
+            assert_eq!(ed.handle_at(rect, &[(handle, big)], tip), Some(handle));
+        }
     }
 
     #[test]

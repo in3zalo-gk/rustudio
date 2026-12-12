@@ -27,7 +27,7 @@ use crate::anim_editor::rig_viz;
 use crate::anim_editor::state::{
     ActiveDialog, EditorState, PivotMode, PlayState, RigCache, RigJointKind, ToolMode,
 };
-use crate::viewport::AXIS_COLORS;
+use crate::viewport::{gizmo_color, gizmo_size, gizmo_thickness};
 
 const HOVER_COLOR: Color32 = Color32::from_rgb(255, 214, 92);
 const IDENTITY_XFORM: Xform = Xform {
@@ -535,7 +535,7 @@ pub(crate) fn build_gizmo_handles(
     let mut out = Vec::new();
     let origin = pivot.pos;
     let axes = pivot.rot;
-    let wpp = cam.world_per_px(rect, origin);
+    let wpp = cam.world_per_px(rect, origin) * gizmo_size();
 
     for axis in 0..3 {
         let dir = axes.col(axis);
@@ -576,11 +576,12 @@ pub(crate) fn build_gizmo_handles(
 }
 
 pub(crate) fn hit_test_handles(handles: &[(GizmoHandle, Vec<Pos2>)], p: Pos2) -> Option<GizmoHandle> {
+    let size = gizmo_size();
     let mut best: Option<(f32, GizmoHandle)> = None;
     for (h, pts) in handles {
         let d = match h.tool {
             ToolMode::Move if pts.len() >= 2 => {
-                let head_tip = pts[1] + (pts[1] - pts[0]).normalized() * 16.0;
+                let head_tip = pts[1] + (pts[1] - pts[0]).normalized() * (16.0 * size);
                 dist_to_segment(p, pts[0], head_tip)
             }
             _ => pts
@@ -601,15 +602,17 @@ pub(crate) fn draw_gizmo_handles(
     hovered: Option<GizmoHandle>,
     active: Option<GizmoHandle>,
 ) {
+    let size = gizmo_size();
+    let thickness = gizmo_thickness();
     for (h, pts) in handles {
         let is_active = active == Some(*h);
         let is_hover = !is_active && hovered == Some(*h);
         let color = if is_active || is_hover {
             HOVER_COLOR
         } else {
-            AXIS_COLORS[h.axis]
+            gizmo_color(h.axis)
         };
-        let width = if is_active {
+        let width = thickness * if is_active {
             7.0
         } else if is_hover {
             6.0
@@ -624,9 +627,9 @@ pub(crate) fn draw_gizmo_handles(
                 let dir = (b - a).normalized();
                 if dir.length_sq() > 0.5 {
                     let perp = Vec2::new(-dir.y, dir.x);
-                    let tip = b + dir * 16.0;
-                    let left = b - dir * 4.0 + perp * 9.0;
-                    let right = b - dir * 4.0 - perp * 9.0;
+                    let tip = b + dir * (16.0 * size);
+                    let left = b + (perp * 9.0 - dir * 4.0) * size;
+                    let right = b - (perp * 9.0 + dir * 4.0) * size;
                     painter.add(egui::Shape::convex_polygon(
                         vec![tip, left, right],
                         color,
