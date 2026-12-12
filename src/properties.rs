@@ -4046,14 +4046,6 @@ impl Editor {
                                 (Variant::Float32(f), Some(c)) => rustudio_core::mech::setter_clamp(&c, &name, *f)
                                     .map(Variant::Float32)
                                     .unwrap_or_else(|| v.clone()),
-                                (Variant::Vector3(vec), Some(c)) if name == "Size" && doc::is_a(&c, "BasePart") => {
-                                    let m = rustudio_core::mech::MIN_PART_SIZE;
-                                    Variant::Vector3(rbx_dom_weak::types::Vector3::new(
-                                        vec.x.max(m),
-                                        vec.y.max(m),
-                                        vec.z.max(m),
-                                    ))
-                                }
                                 _ => v.clone(),
                             };
                             (*r, ustr(&name), val)
@@ -4092,15 +4084,7 @@ impl Editor {
                             continue;
                         }
                         if let Some(old) = self.prop_value(r, &c, &name) {
-                            if let Some(mut nv) = sub.apply(&old) {
-                                if name == "Size" && doc::is_a(&c, "BasePart") {
-                                    if let Variant::Vector3(vec) = &mut nv {
-                                        let m = rustudio_core::mech::MIN_PART_SIZE;
-                                        vec.x = vec.x.max(m);
-                                        vec.y = vec.y.max(m);
-                                        vec.z = vec.z.max(m);
-                                    }
-                                }
+                            if let Some(nv) = sub.apply(&old) {
                                 changes.push((r, ustr(&name), nv));
                             }
                         }
@@ -5863,21 +5847,18 @@ mod tests {
         assert_eq!(after.pos, Vec3::new(10.0, 5.0, -2.5));
         assert_eq!(after.rot, orig_rot, "position-only edit drifted rotation matrix");
 
-        // Size edit must clamp components to >= MIN_PART_SIZE (0.001).
+        // Whole-vector and component edits use the same limits.
         ed.apply_prop_edits(
             &[r],
             r,
-            vec![super::Edit::Prop("Size".into(), Variant::Vector3(rv3(Vec3::new(0.0, -5.0, 0.0001))))],
+            vec![super::Edit::Prop("Size".into(), Variant::Vector3(rv3(Vec3::new(0.0, 3000.0, 0.0001))))],
         );
         let sz = match ed.game.doc.prop(r, "Size") {
             Some(Variant::Vector3(v)) => rustudio_core::math::v3(v),
             other => panic!("missing Size: {other:?}"),
         };
-        assert!(
-            sz.x >= rustudio_core::mech::MIN_PART_SIZE
-                && sz.y >= rustudio_core::mech::MIN_PART_SIZE
-                && sz.z >= rustudio_core::mech::MIN_PART_SIZE,
-            "Size was not clamped to MIN_PART_SIZE: {sz:?}"
-        );
+        assert_eq!(sz, Vec3::new(0.001, 2048.0, 0.001));
+        ed.apply_prop_edits(&[r], r, vec![super::Edit::SubProp("Size".into(), super::SubEdit::Vec3(2, 8192.0))]);
+        assert_eq!(ed.game.doc.prop(r, "Size"), Some(Variant::Vector3(rv3(Vec3::new(0.001, 2048.0, 2048.0)))));
     }
 }
