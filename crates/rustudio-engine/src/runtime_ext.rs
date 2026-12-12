@@ -8374,7 +8374,7 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
         }
         (_, "CollisionGroupId") if doc::is_a(class, "BasePart") => {
             let id = crate::runtime::domains::world::groups::part_collision_group_id(lua, r)?;
-            Ok(Some(Value::Integer(id as i64)))
+            Ok(Some(Value::Integer(id as mlua::Integer)))
         }
         (_, "Mass" | "AssemblyMass") if doc::is_a(class, "BasePart") => {
             // Plastic density × volume; a character's assembly is its whole

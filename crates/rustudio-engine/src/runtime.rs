@@ -6957,7 +6957,7 @@ fn newindex_routed(
             _ => 0,
         };
         let same = match &value {
-            Value::Integer(n) => *n == cur,
+            Value::Integer(n) => i64::from(*n) == cur,
             Value::Number(n) => n.is_finite() && (*n as i64) == cur && (*n as i64 as f64) == *n,
             Value::String(s) => s.to_str().ok().and_then(|t| t.trim().parse::<f64>().ok()).is_some_and(|n| (n as i64) == cur && (n as i64 as f64) == n),
             _ => false,

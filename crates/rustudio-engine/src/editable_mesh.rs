@@ -1354,7 +1354,7 @@ fn lua_typeof(v: &Value) -> &'static str {
 
 fn luau_int64_arg(v: &Value, arg_pos: usize, method: Option<&str>) -> mlua::Result<i64> {
     match v {
-        Value::Integer(n) => Ok(*n),
+        Value::Integer(n) => Ok(i64::from(*n)),
         Value::Number(n) => Ok(n.round() as i64),
         other => {
             let to = match method {
@@ -2461,7 +2461,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         "IdDebugString" => {
             let id: i64 = match &a1 {
                 Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
-                Value::Integer(n) => *n,
+                Value::Integer(n) => i64::from(*n),
                 Value::Number(n) => n.round() as i64,
                 Value::String(s) => s
                     .to_str()

@@ -170,7 +170,7 @@ impl ActiveTables {
 fn key_to_bytes(lua: &Lua, k: &Value) -> mlua::Result<Box<[u8]>> {
     match k {
         Value::String(s) => Ok(Box::from(&*s.as_bytes())),
-        Value::Integer(i) => Ok(format_i64_bytes(*i)),
+        Value::Integer(i) => Ok(format_i64_bytes(i64::from(*i))),
         Value::Number(n) => {
             // Numeric dictionary keys truncate to int64 and format as base-10.
             let iv = if n.is_finite() && *n >= i64::MIN as f64 && *n <= i64::MAX as f64 {
