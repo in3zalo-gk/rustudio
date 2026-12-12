@@ -90,7 +90,30 @@ pub const START_CAMERA_PITCH_DEG: f32 = -24.0;
 // Tools and snapping
 pub const MOVE_SNAP: f32 = 1.0; // studs; the Scale tool snaps to the same increment
 pub const ROTATE_SNAP_DEG: f32 = 45.0; // Studio Home toolbar rotate increment
+// Studio Primitive size storage and ScaleDragger.getMinMaxSizes.
+// The separate 0.05 physics floor never changes the reflected Size.
 pub const MIN_PART_SIZE: f32 = 0.001;
+pub const MAX_PART_SIZE: f32 = 2048.0;
+pub const TRUSS_WIDTH: f32 = 2.0;
+pub const MAX_TRUSS_SIZE: f32 = 512.0;
+
+/// Studio's Size setter for finite vectors. ExtrudedPartInstance
+/// passes through an already shaped truss, even one shorter than its width.
+/// Otherwise it picks the longest axis *after* clamping, breaking ties X, Y, Z.
+pub fn clamp_part_size(size: glam::Vec3, truss: bool) -> glam::Vec3 {
+    use glam::Vec3;
+    if truss && (size.cmpeq(Vec3::splat(TRUSS_WIDTH)).bitmask().count_ones() < 2
+        || size.max_element() > MAX_TRUSS_SIZE)
+    {
+        let bounded = size.clamp(Vec3::splat(TRUSS_WIDTH), Vec3::splat(MAX_TRUSS_SIZE));
+        let mut result = Vec3::splat(TRUSS_WIDTH);
+        let axis = if bounded.x >= bounded.y.max(bounded.z) { 0 } else if bounded.y >= bounded.z { 1 } else { 2 };
+        result[axis] = bounded[axis];
+        return result;
+    }
+    size.clamp(Vec3::splat(MIN_PART_SIZE), Vec3::splat(MAX_PART_SIZE))
+}
+
 pub const GIZMO_ARROW_PX: f32 = 180.0;
 pub const GIZMO_RING_PX: f32 = 160.0;
 pub const GIZMO_HIT_PX: f32 = 19.2;

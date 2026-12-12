@@ -4181,11 +4181,11 @@ impl Document {
     ) {
         let mut changes = Vec::new();
         let mut edits = edits;
-        for (r, name, value) in &mut edits {
-            if let Some(inst) = self.dom.get_by_ref(*r) {
-                normalize_lighting_clock_time(inst.class.as_str(), name.as_str(), value);
-            }
-        }
+        edits.retain_mut(|(r, name, value)| {
+            let Some(inst) = self.dom.get_by_ref(*r) else { return false };
+            normalize_lighting_clock_time(inst.class.as_str(), name.as_str(), value);
+            normalize_part_size(&inst.class, name.as_str(), value)
+        });
         let mut twins: Vec<(Ref, Ustr, Variant)> = Vec::new();
         for (r, name, value) in &edits {
             let Some(inst) = self.dom.get_by_ref(*r) else {
@@ -4227,6 +4227,9 @@ impl Document {
         for (r, name, old, mut new) in changes {
             if let Some(inst) = self.dom.get_by_ref(r) {
                 let cls = inst.class;
+                if !normalize_part_size(&cls, name.as_str(), &mut new) {
+                    continue;
+                }
                 normalize_lighting_clock_time(cls.as_str(), name.as_str(), &mut new);
                 let new_twins = prop_twins(cls.as_str(), Some(inst), name.as_str(), &new);
                 if !new_twins.is_empty() {
@@ -4330,6 +4333,9 @@ impl Document {
                 return;
             };
             let class = inst.class;
+            if !normalize_part_size(&class, name.as_str(), &mut value) {
+                return;
+            }
             normalize_lighting_clock_time(class.as_str(), name.as_str(), &mut value);
             let twins: Vec<(Ustr, Variant)> = prop_twins(class.as_str(), Some(inst), name.as_str(), &value)
                 .into_iter()
@@ -4404,6 +4410,15 @@ impl Document {
         };
         let r = self.dom.insert(parent, builder);
         let class = self.class_of(r).map(|c| c.to_string()).unwrap_or_default();
+        if is_a(&class, "BasePart") {
+            let inst = self.dom.get_by_ref_mut(r).unwrap();
+            let key = ustr("Size");
+            if let Some(value) = inst.properties.get_mut(&key) {
+                if !normalize_part_size(&class, "Size", value) {
+                    inst.properties.remove(&key);
+                }
+            }
+        }
         let mut changes = vec![Change::Create { r, parent }];
         // StudioUIBlurInsertClearsParentBackground. This is an editor
         // insertion, never a side effect of deserialization or Instance.new.
@@ -4902,6 +4917,27 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn part_size_limits_apply_to_edits_live_writes_and_history() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let mesh = d.insert(ws, InstanceBuilder::new("MeshPart").with_property("Size", Vector3::new(1., 2., 9000.)));
+        let box_adornment = d.insert(ws, InstanceBuilder::new("BoxHandleAdornment"));
+        let key = ustr("Size");
+        let size = |x, y, z| Variant::Vector3(Vector3::new(x, y, z));
+        let raw = size(-1., 0.01, 4096.);
+        d.set_props("Size", vec![(mesh, key, raw.clone()), (box_adornment, key, raw.clone())], None);
+        assert_eq!(d.prop(mesh, "Size"), Some(size(0.001, 0.01, 2048.)));
+        assert_eq!(d.prop(box_adornment, "Size"), Some(raw));
+        d.undo().unwrap();
+        assert_eq!(d.prop(mesh, "Size"), Some(size(1., 2., 2048.)));
+        d.redo().unwrap();
+        d.set_prop_live(mesh, key, size(3., f32::NAN, 1.));
+        assert_eq!(d.prop(mesh, "Size"), Some(size(0.001, 0.01, 2048.)));
+        d.set_prop_live(mesh, key, size(4096., 0., 9.));
+        assert_eq!(d.prop(mesh, "Size"), Some(size(2048., 0.001, 9.)));
+    }
 
     /// `is_a`'s front table answers as the reflection walk does for names
     /// of every length class (under 4, 4–7, 8–16, over 16 bytes), asked
@@ -5695,6 +5731,21 @@ fn lighting_time_read(inst: &rbx_dom_weak::Instance, name: &str) -> Variant {
         }
         Variant::String(crate::mech::format_time_of_day(crate::mech::CLOCK_TIME))
     }
+}
+
+/// Apply the native part setter before recording or comparing a property.
+/// A non-finite vector rejects the whole write.
+pub fn normalize_part_size(class: &str, name: &str, value: &mut Variant) -> bool {
+    if matches!(name, "Size" | "size") && is_a(class, "BasePart") {
+        if let Variant::Vector3(v) = value {
+            let size = crate::math::v3(*v);
+            if !size.is_finite() {
+                return false;
+            }
+            *v = crate::math::rv3(mech::clamp_part_size(size, class == "TrussPart"));
+        }
+    }
+    true
 }
 
 fn normalize_lighting_clock_time(class: &str, name: &str, value: &mut Variant) {

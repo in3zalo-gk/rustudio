@@ -194,7 +194,28 @@
    "group": "tools",
    "value": 0.001,
    "unit": "studs",
-   "estimated": true
+   "source": "Studio Size setter minimum"
+  },
+  {
+   "name": "maximum part size",
+   "group": "tools",
+   "value": 2048,
+   "unit": "studs per axis",
+   "source": "Studio Size setter maximum"
+  },
+  {
+   "name": "truss width and single-truss Scale tool minimum",
+   "group": "tools",
+   "value": 2,
+   "unit": "studs",
+   "source": "Studio truss setter and Scale tool limits"
+  },
+  {
+   "name": "maximum truss length",
+   "group": "tools",
+   "value": 512,
+   "unit": "studs",
+   "source": "Studio truss setter and Scale tool limits"
   },
   {
    "name": "move arrow length",

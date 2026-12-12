@@ -4024,13 +4024,6 @@ fn camera_zoom_opposite(class: &str, property: &str) -> Option<&'static str> {
     }
 }
 
-#[inline]
-fn clamp_part_size(v: Vec3) -> Vector3 {
-    // Studio clamps finite BasePart.Size axes to [0.001, 2048] studs.
-    let c = |x: f32| if x.is_finite() { x.clamp(0.001, 2048.0) } else { x };
-    Vector3::new(c(v.x), c(v.y), c(v.z))
-}
-
 /// `inst.key = value` for a reflected property stored as given: no domain,
 /// runtime_ext or capability rule takes the member, it isn't one of
 /// newindex_routed's own (Name, Parent, Attachment / BasePart frames, a
@@ -4134,7 +4127,7 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<
                 if !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite() {
                     return Some(Ok(w.now.is_empty()));
                 }
-                Variant::Vector3(clamp_part_size(v))
+                Variant::Vector3(rustudio_core::math::rv3(mech::clamp_part_size(v, class == "TrussPart")))
             } else {
                 Variant::Vector3(Vector3::new(v.x, v.y, v.z))
             }
@@ -4330,11 +4323,7 @@ pub(crate) fn typed_write_direct(
                 if !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite() {
                     return true;
                 }
-                Variant::Vector3(Vector3::new(
-                    v.x.clamp(0.001, 2048.0),
-                    v.y.clamp(0.001, 2048.0),
-                    v.z.clamp(0.001, 2048.0),
-                ))
+                Variant::Vector3(rustudio_core::math::rv3(mech::clamp_part_size(v, class == "TrussPart")))
             } else {
                 Variant::Vector3(Vector3::new(v.x, v.y, v.z))
             }
@@ -5890,6 +5879,13 @@ fn store_prop_in_world(
         None
     };
     let mut v = v;
+    if matches!(name, "Size" | "size") {
+        if let Some(class) = w.d().class_of(r) {
+            if !doc::normalize_part_size(&class, name, &mut v) {
+                return Ok(());
+            }
+        }
+    }
     if name == "CanvasPosition" {
         if let Variant::Vector2(cp) = v {
             let is_sf = w.d().class_of(r).is_some_and(|c| c == "ScrollingFrame");
@@ -6868,10 +6864,7 @@ fn newindex_routed(
             "Size" => {
                 let v =
                     opt_ud::<LVector3>(&value).ok_or_else(|| bad_assign(key, "Vector3", &value))?;
-                if !v.0.is_finite() {
-                    return Ok(());
-                }
-                return store_prop(lua, r, "Size", Variant::Vector3(clamp_part_size(v.0)));
+                return store_prop(lua, r, "Size", Variant::Vector3(rustudio_core::math::rv3(v.0)));
             }
             "BrickColor" | "brickColor" => {
                 let b = opt_ud::<LBrickColor>(&value)
@@ -7077,18 +7070,6 @@ fn newindex_routed(
     if let Variant::Float32(f) = v {
         if let Some(c) = mech::setter_clamp(class, canon, f) {
             v = Variant::Float32(c);
-        }
-    }
-    if canon == "Size" && doc::is_a(class, "BasePart") {
-        if let Variant::Vector3(s) = v {
-            if !s.x.is_finite() || !s.y.is_finite() || !s.z.is_finite() {
-                return Ok(());
-            }
-            v = Variant::Vector3(Vector3::new(
-                s.x.clamp(0.001, 2048.0),
-                s.y.clamp(0.001, 2048.0),
-                s.z.clamp(0.001, 2048.0),
-            ));
         }
     }
     // A write to either zoom limit is bounded by the other limit.

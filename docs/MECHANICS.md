@@ -288,6 +288,19 @@ by id.
 | New / Open / Save / Save as | Ctrl+N / Ctrl+O / Ctrl+S / Ctrl+Shift+S | estimated |
 | Multi-select | Ctrl or Shift click (viewport), Ctrl toggle / Shift range (Explorer), drag box | request (multi-select) |
 
+## Part size limits
+
+| Write | Size in studs | Behaviour |
+|---|---|---|
+| BasePart.Size | Each axis independently from 0.001 through 2048, inclusive | Both spellings of Size and MeshPart use the same limits. A non-finite component rejects the entire write. |
+| TrussPart.Size | Two axes equal 2, the third at most 512 | A valid cross section allows lengths down to 0.001. Otherwise clamp to 2–512 and keep the longest axis, preferring X then Y then Z on ties. |
+| BasePart:Resize | Same setter limits | Move the center by half the requested change before clamping the size. |
+
+The 0.05 floor applies to physics geometry. Studio's Scale tool uses 2–512
+for one truss and 0.001–2048 otherwise. Uniform scaling uses the smallest
+and largest affected part dimensions to bound a shared factor. A selection
+can span more than 2048 studs. A drag may always keep its starting size.
+
 ## New objects and the starter place
 
 | Value | Number | Source |

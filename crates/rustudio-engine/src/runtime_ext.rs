@@ -10076,7 +10076,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 Value::Integer(n) => n as f32,
                 other => return Err(rt_err(format!("Unable to cast {} to float", other.type_name()))),
             };
-            let (class, is_ball, size, xf) = {
+            let (is_ball, size, xf) = {
                 let w = world(lua)?;
                 let d = w.d();
                 let cls = d.class_of(this).unwrap_or_default();
@@ -10084,42 +10084,23 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                     && rustudio_render::scene::enum_u32(d.prop(this, "Shape")).unwrap_or(1) == 0;
                 let sz = rustudio_render::scene::vec3_of(d.prop(this, "Size")).unwrap_or(Vec3::new(4.0, 1.0, 2.0));
                 let cf = rustudio_render::scene::xform_of(d, this).unwrap_or(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY });
-                (cls, ball, sz, cf)
-            };
-            let min_dim = if class == "TrussPart" { 2.0 } else { 0.001 };
-            // Enum.NormalId: Right=0 (+X), Top=1 (+Y), Back=2 (+Z), Left=3 (-X), Bottom=4 (-Y), Front=5 (-Z)
-            let (axis_idx, sign, local_n) = match normal_val {
-                0 => (0, 1.0_f32, Vec3::X),
-                1 => (1, 1.0_f32, Vec3::Y),
-                2 => (2, 1.0_f32, Vec3::Z),
-                3 => (0, -1.0_f32, -Vec3::X),
-                4 => (1, -1.0_f32, -Vec3::Y),
-                5 => (2, -1.0_f32, -Vec3::Z),
-                _ => return one(Value::Boolean(false)),
-            };
-            let mut new_size = size;
-            let cur = match axis_idx {
-                0 => size.x,
-                1 => size.y,
-                _ => size.z,
+                (ball, sz, cf)
             };
             if !delta.is_finite() {
                 return one(Value::Boolean(false));
             }
-            let target = (cur + delta).max(min_dim);
-            let actual_delta = target - cur;
+            // Studio moves by half the requested change before
+            // calling the Size setter, which applies the part limits.
+            let axis = (normal_val % 3) as usize;
+            let sign = if normal_val < 3 { 1.0 } else { -1.0 };
+            let mut new_size = size;
             if is_ball {
-                new_size = Vec3::splat(target);
+                new_size += Vec3::splat(delta);
             } else {
-                match axis_idx {
-                    0 => new_size.x = target,
-                    1 => new_size.y = target,
-                    _ => new_size.z = target,
-                }
+                new_size[axis] += delta;
             }
-            let _ = sign;
             let new_xf = Xform {
-                pos: xf.pos + xf.rot * (local_n * (actual_delta * 0.5)),
+                pos: xf.pos + xf.rot * ((new_size - size) * (sign * 0.5)),
                 rot: xf.rot,
             };
             store_prop(lua, this, "Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(new_size.x, new_size.y, new_size.z)))?;

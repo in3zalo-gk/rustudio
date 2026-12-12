@@ -2616,24 +2616,9 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             Err(not_member(lua, r, class, key)?)
         }
         ("TrussPart", "Size") => {
-            // Adapted from roblox-engine-emulator (lua/instance.rs truss_size):
-            // a TrussPart keeps 2 studs on two axes and up to 512 on one axis.
             if let Some(v) = ud::<LVector3>(value) {
-                let raw = [v.0.x, v.0.y, v.0.z];
-                if raw.iter().all(|c| c.is_finite()) {
-                    let mut kept = [2.0f32; 3];
-                    let other = (0..3).filter(|&a| raw[a] != 2.0).count();
-                    if other == 1 {
-                        let a = (0..3).find(|&a| raw[a] != 2.0).unwrap_or(0);
-                        kept[a] = raw[a].clamp(0.001, 512.0);
-                    } else if other > 1 {
-                        let a = (0..3).fold(0, |best, i| if raw[i] > raw[best] { i } else { best });
-                        kept[a] = raw[a].clamp(2.0, 512.0);
-                    }
-                    let v3 = Variant::Vector3(rbx_dom_weak::types::Vector3::new(kept[0], kept[1], kept[2]));
-                    store_prop(lua, r, "Size", v3)?;
-                    return Ok(true);
-                }
+                store_prop(lua, r, "Size", Variant::Vector3(rustudio_core::math::rv3(v.0)))?;
+                return Ok(true);
             }
             Ok(false)
         }
@@ -2810,7 +2795,7 @@ fn scale_to(lua: &Lua, model: Ref, args: &MultiValue) -> mlua::Result<MultiValue
             if doc::is_a(c, "BasePart") {
                 if let (Some(x), Some(size)) = (xf(d, r, "CFrame"), v3p(d, r, "Size")) {
                     let pos = pivot.pos + (x.pos - pivot.pos) * k;
-                    writes.push((r, "Size", v3((size * k).clamp(Vec3::splat(0.001), Vec3::splat(2048.0)))));
+                    writes.push((r, "Size", v3(size * k)));
                     writes.push((r, "CFrame", Variant::CFrame(Xform { pos, rot: x.rot }.to_cframe())));
                 }
             } else if c == "Attachment" || c == "Bone" {
