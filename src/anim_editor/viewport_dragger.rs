@@ -23,7 +23,7 @@ use rustudio_render::scene::Scene;
 
 use crate::anim_editor::constants::{PROP_POSITION, PROP_ROTATION, PROP_X, PROP_Y, PROP_Z};
 use crate::anim_editor::model::{KeyframeValue, TrackType};
-use crate::anim_editor::rig_viz;
+use crate::anim_editor::{ik::r6, rig_viz};
 use crate::anim_editor::state::{
     EditorState, PivotMode, PlayState, RigCache, RigJointKind, ToolMode,
 };
@@ -97,7 +97,18 @@ impl DragAmount {
 }
 
 #[derive(Debug, Clone)]
+struct PlaneDrag {
+    start: Pos2,
+    scale: f32,
+    right: Vec3,
+    up: Vec3,
+    x: DragAmount,
+    y: DragAmount,
+}
+
+#[derive(Debug, Clone)]
 struct ActiveGizmoDrag {
+    plane: Option<PlaneDrag>,
     handle: GizmoHandle,
     pivot: Xform,
     /// Origins and axes at mouse-down, independent of subsequent pose updates.
@@ -114,6 +125,10 @@ struct ActiveGizmoDrag {
     dragged_joints: Vec<String>,
     /// Snapshotted effector world CFrame when IK is enabled.
     orig_effector_world: Option<Xform>,
+    /// Joint-local frames in rig units, baked into the clip only on release.
+    ik_preview: Vec<(String, Xform)>,
+    rig_root: Option<Ref>,
+    tick: i32,
     amount: DragAmount,
 }
 
@@ -191,6 +206,16 @@ pub fn compute_joint_pivot(
     })
 }
 
+fn r6_control(doc: &Document, state: &EditorState, name: &str) -> Option<Xform> {
+    let rig = &state.rig_cache;
+    let offset = r6::offset(doc, rig, &state.ik, name)?;
+    let part = doc::xform_of(doc, *rig.part_refs.get(name)?)?;
+    Some(Xform {
+        pos: part.apply(offset),
+        rot: if state.viewport_dragger.world_space { Mat3::IDENTITY } else { part.rot },
+    })
+}
+
 fn selection_pivot(
     doc: &Document,
     scene: &Scene,
@@ -198,6 +223,11 @@ fn selection_pivot(
     names: &[String],
 ) -> Option<Xform> {
     let local = !state.viewport_dragger.world_space;
+    if state.ik.enabled && r6::supported(&state.rig_cache) {
+        if let Some(target) = r6_control(doc, state, names.last()?) {
+            return Some(target);
+        }
+    }
     let mut pivots = names.iter().rev().filter_map(|name|
         compute_joint_pivot(doc, scene, &state.rig_cache, name, local)
     );
@@ -825,6 +855,27 @@ pub fn handle_viewport_interaction(
         Vec::new()
     };
 
+    // R6 control centres are draggable in the camera plane, even when
+    // the current tool is Rotate. The usual gizmo still handles axis edits.
+    let r6_active = has_active_clip && state.ik.enabled && r6::supported(&state.rig_cache);
+    let target_hit = if r6_active && in_rect && active_drag.is_none() && resp.contains_pointer() {
+        pointer_pos.and_then(|p| {
+            r6::CONTROLS.into_iter().filter_map(|name| {
+                let center = cam.project(rect, r6_control(doc, state, name)?.pos)?;
+                let d = p.distance(center);
+                (d <= 10.0 * gizmo_size()).then_some((name, d))
+            }).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(name, _)| name)
+        })
+    } else {
+        None
+    };
+    if let Some(name) = target_hit.filter(|_| primary_pressed) {
+        select_joint_in_state(state, name, false);
+        selected_names = vec![name.to_owned()];
+        selected_set = selected_names.iter().cloned().collect();
+        action.consumed_pointer = true;
+    }
+
     let gizmo_pivot = if has_active_clip {
         selection_pivot(doc, scene, state, &selected_names)
     } else {
@@ -836,7 +887,10 @@ pub fn handle_viewport_interaction(
         .map(|piv| build_gizmo_handles(rect, cam, piv, state.viewport_dragger.tool))
         .unwrap_or_default();
 
-    let hovered_handle = if active_drag.is_none() && in_rect && (!primary_down || primary_pressed) {
+    let hovered_handle = if target_hit.is_some() {
+        // Zero sign denotes the centre, independent of either axis arrow.
+        Some(GizmoHandle { tool: ToolMode::Move, axis: 0, sign: 0.0 })
+    } else if active_drag.is_none() && in_rect && (!primary_down || primary_pressed) {
         pointer_pos.and_then(|p| hit_test_handles(&handles, p))
     } else {
         None
@@ -848,12 +902,24 @@ pub fn handle_viewport_interaction(
     if let Some(mut drag) = active_drag.take() {
         action.consumed_pointer = true;
 
-        if primary_down {
+        let valid = has_active_clip && state.viewport_dragger.dragging
+            && drag.rig_root == state.rig_cache.root_ref && drag.tick == state.playback.playhead
+            && state.playback.play_state == PlayState::Pause && !state.read_only;
+        if primary_down && valid {
             if let Some(p) = pointer_pos {
                 let ray = cam.ray(rect, p);
                 let plus = state.viewport_dragger.pivot_mode.is_some();
-                let global_delta = match drag.handle.tool {
-                    ToolMode::Move => {
+                let global_delta = match (drag.handle.tool, &mut drag.plane) {
+                    (ToolMode::Move, Some(plane)) => {
+                        let mouse = (p - plane.start) * plane.scale;
+                        let x = plane.x.update(mouse.x, snap_move, modifiers.shift, plus);
+                        let y = plane.y.update(-mouse.y, snap_move, modifiers.shift, plus);
+                        let pos = plane.right * x + plane.up * y;
+                        drag.amount.applied = pos.length();
+                        drag.amount.precise = plane.x.precise;
+                        Some(Xform { pos, rot: Mat3::IDENTITY })
+                    }
+                    (ToolMode::Move, None) => {
                         let dir = drag.pivot.rot.col(drag.handle.axis) * drag.handle.sign;
                         let raw_d = ray
                             .closest_on_line(drag.pivot.pos, dir)
@@ -865,7 +931,7 @@ pub fn handle_viewport_interaction(
                             rot: Mat3::IDENTITY,
                         })
                     }
-                    ToolMode::Rotate => {
+                    (ToolMode::Rotate, _) => {
                         let a = (p.y - drag.center_px.y).atan2(p.x - drag.center_px.x);
                         let pi = std::f32::consts::PI;
                         drag.turned_rad += (a - drag.last_angle + pi).rem_euclid(2.0 * pi) - pi;
@@ -885,11 +951,12 @@ pub fn handle_viewport_interaction(
                 if let Some(delta) = global_delta {
                     if !state.read_only
                         && state.playback.play_state == PlayState::Pause
-                        && (drag.amount.applied.abs() > 1e-4 || state.viewport_dragger.has_drag_waypoint)
+                        && (drag.amount.applied.abs() > 1e-4 || state.viewport_dragger.has_drag_waypoint
+                            || !drag.ik_preview.is_empty())
                     {
                         // Add ONE undo waypoint on the first actual move/rotate so
                         // clicking a gizmo handle without moving never pushes a no-op waypoint.
-                        if !state.viewport_dragger.has_drag_waypoint {
+                        if !state.ik.enabled && !state.viewport_dragger.has_drag_waypoint {
                             state.add_waypoint();
                             state.viewport_dragger.has_drag_waypoint = true;
                             action.commit_waypoint = true;
@@ -910,21 +977,10 @@ pub fn handle_viewport_interaction(
                                     target_world,
                                     drag.handle.tool == ToolMode::Rotate,
                                 );
-                                let scale = if rig_scale.abs() > 1e-6 {
-                                    rig_scale
-                                } else {
-                                    1.0
-                                };
                                 if let Some(solved) = solved {
-                                    for (j_name, mut xf) in solved.joint_transforms {
-                                        xf.pos /= scale;
-                                        commit_joint_transform(
-                                            state,
-                                            &j_name,
-                                            xf.orthonormalized(),
-                                        );
-                                        action.pose_changed = true;
-                                    }
+                                    drag.ik_preview = solved.joint_transforms;
+                                    super::rig::preview_ik(doc, &state.rig_cache, &drag.ik_preview);
+                                    ctx.request_repaint();
                                 }
                             }
                         } else {
@@ -991,16 +1047,26 @@ pub fn handle_viewport_interaction(
                     }
                 }
             }
+        }
 
-            if !primary_released {
-                state.viewport_dragger.dragging = true;
-                active_drag = Some(drag);
-            } else {
-                state.viewport_dragger.dragging = false;
-                state.viewport_dragger.has_drag_waypoint = false;
-                state.viewport_dragger.drag_start_transforms.clear();
-            }
+        if valid && primary_down && !primary_released {
+            active_drag = Some(drag);
         } else {
+            if !drag.ik_preview.is_empty() {
+                if valid && state.ik.enabled && primary_released {
+                    state.add_waypoint();
+                    action.commit_waypoint = true;
+                    let scale = state.rig_cache.rig_scale;
+                    for (name, mut xf) in drag.ik_preview {
+                        if scale.is_finite() && scale > 0.0 {
+                            xf.pos /= scale;
+                        }
+                        commit_joint_transform(state, &name, xf);
+                    }
+                }
+                // Re-evaluate the clip also when a preview is cancelled.
+                action.pose_changed = true;
+            }
             state.viewport_dragger.dragging = false;
             state.viewport_dragger.has_drag_waypoint = false;
             state.viewport_dragger.drag_start_transforms.clear();
@@ -1020,6 +1086,14 @@ pub fn handle_viewport_interaction(
             if primary_pressed && !state.read_only && state.playback.play_state == PlayState::Pause
             {
                 action.consumed_pointer = true;
+                let plane = target_hit.map(|_| PlaneDrag {
+                    start: p,
+                    scale: cam.world_per_px(rect, pivot.pos),
+                    right: cam.right(),
+                    up: cam.up(),
+                    x: DragAmount::default(),
+                    y: DragAmount::default(),
+                });
                 let dir = pivot.rot.col(handle.axis) * handle.sign;
                 let start_param = ray.closest_on_line(pivot.pos, dir).unwrap_or(0.0);
                 let center_px = cam.project(rect, pivot.pos).unwrap_or(p);
@@ -1117,6 +1191,7 @@ pub fn handle_viewport_interaction(
                 state.viewport_dragger.dragging = true;
 
                 active_drag = Some(ActiveGizmoDrag {
+                    plane,
                     handle,
                     pivot,
                     individual,
@@ -1128,6 +1203,9 @@ pub fn handle_viewport_interaction(
                     orig_bone_snapshots,
                     dragged_joints: selected_names.clone(),
                     orig_effector_world,
+                    ik_preview: Vec::new(),
+                    rig_root: state.rig_cache.root_ref,
+                    tick: state.playback.playhead,
                     amount: DragAmount {
                         precise: modifiers.shift && state.viewport_dragger.pivot_mode.is_some(),
                         ..Default::default()
@@ -1220,6 +1298,26 @@ pub fn handle_viewport_interaction(
             hovered_handle,
             active_drag.as_ref().map(|d| d.handle),
         );
+    }
+
+    if r6_active {
+        for name in r6::CONTROLS {
+            let Some(p) = r6_control(doc, state, name).and_then(|cf| cam.project(rect, cf.pos)) else {
+                continue;
+            };
+            let hovered = target_hit == Some(name);
+            let color = if hovered || selected_set.contains(name) {
+                HOVER_COLOR
+            } else {
+                Color32::from_rgb(70, 220, 241)
+            };
+            let radius = 7.0 * gizmo_size();
+            painter.circle(p, radius, Color32::from_black_alpha(180), Stroke::new(2.0, color));
+            painter.circle_filled(p, radius * 0.4, color);
+            if hovered {
+                ctx.set_cursor_icon(egui::CursorIcon::Grab);
+            }
+        }
     }
 
     if let Some(ref drag) = active_drag {

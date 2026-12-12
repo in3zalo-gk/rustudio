@@ -1122,6 +1122,7 @@ pub fn build_rig_cache(doc: &Document, root_model: Ref) -> RigCache {
     sort_anim_saves_latest(&mut cache.legacy_anim_saves);
     cache.compatible_place_anims = list_compatible_place_anims(doc, &cache);
 
+    cache.ik = super::ik::PhysicalRig::discover(doc, &cache);
     cache.validation_issues = validate_rig(doc, root_model);
     cache
 }
@@ -1321,6 +1322,19 @@ fn solve_edit_mode_fk(
             }
         }
     }
+}
+
+/// Preview a physical drag without changing tracks, joint instances or history.
+/// Untouched branches keep their current local transforms.
+pub(super) fn preview_ik(doc: &mut Document, rig: &RigCache, solved: &[(String, Xform)]) {
+    let Some(root) = rig.root_part_ref.and_then(|r| rustudio_core::doc::xform_of(doc, r)) else {
+        return;
+    };
+    let mut transforms: HashMap<_, _> = rig.joints_by_part.iter()
+        .map(|(name, joint)| (name.clone(), cframe_prop(doc, joint.joint_ref, "Transform")))
+        .collect();
+    transforms.extend(solved.iter().cloned());
+    solve_edit_mode_fk(doc, rig, root, &transforms);
 }
 
 /// Evaluates `data` at `tick`, writes `Motor6D.Transform`,

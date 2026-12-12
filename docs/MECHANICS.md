@@ -2,6 +2,7 @@
 
 | Rule | What the code does | Where |
 |---|---|---|
+| Animation Clip Editor IK | Scale inverse inertia by 0.1 in the position solve. Use the level-one 3° orientation cap and 0.7 correction fraction. | Studio 0.750, verified with the [clip editor probe](../checks/parity/clip-ik.md) |
 | Camera settings |  |; values; getters |
 | Fly step per camera tick | step = 0.5 studs; if Shift is not held and the keys have been held for more than 120 ticks, step = min(ticks / 240, 15). The key direction (W/S, A/D, Q/E, each ±1) is normalised and scaled by the step | |
 | Fly move | the step is multiplied by Camera Speed (1.5), and by Camera Shift Speed (0.2) while Shift is held, turned into camera space and added to the camera and its focus | |
@@ -3250,3 +3251,13 @@ friction (T10).
 ### UIBlur
 
 Studio 0.750 backdrop presets (BETA-FEATURES-RE §3.3) use 10 effects and 1.5 screens per frame. High uses 17 Gaussian samples per axis (σ 5/10/20 px). Medium and low use Dual Kawase with down offset 0.25 and up offsets 0.20 and 0.15/0.10/0.10 respectively. Rustudio maps viewport detail to these tiers and refreshes each frame.
+
+
+## R6 Clip Editor IK
+
+The [Blender R6 controls](../checks/parity/r6-ik.md) are a Rustudio extension.
+For a two-stud leg the hidden segments measure 0.707054 and 1.198487 studs.
+The hip sits 0.002006 studs below the top and the target sits 0.092733 studs
+above the sole. The optional R6 hand target sits 0.9473 studs below the arm
+centre with two 0.8-stud segments. The leg pole offset is (0, -0.029121, -1.518288). The torso
+control is 0.822560 studs below center. Dimensions scale with part height.

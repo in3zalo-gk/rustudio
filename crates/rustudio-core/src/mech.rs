@@ -632,6 +632,17 @@ pub const MAX_SOFT_SNAPS: usize = 32;
 /// Physical dragger IK solver (`PartMover.moveToWithIk` / `rotateToWithIk`):
 /// 16 outer iterations, move stiffness (0.85, 0.4), rotate stiffness (0.4, 0.85).
 pub const IK_STEP_ITERS: usize = 16;
+/// Studio 0.750 position solver angular scaling, verified by the clip IK probe.
+pub const CLIP_IK_ANGULAR_FACTOR: f32 = 0.1;
+/// Blender R6 control armature in studs for a two-stud leg. See checks/parity/r6-ik.md.
+pub const R6_IK_LEG_LENGTHS: [f32; 2] = [0.707054, 1.198487];
+pub const R6_IK_HIP_INSET: f32 = 0.002006;
+pub const R6_IK_FOOT_HEIGHT: f32 = 0.092733;
+pub const R6_IK_TORSO_PIVOT: f32 = -0.822560;
+pub const R6_IK_POLE: [f32; 2] = [-0.029121, -1.518288];
+/// Optional R6 hand targets, measured relative to the arm centre.
+pub const R6_IK_ARM_LENGTHS: [f32; 2] = [0.8, 0.8];
+pub const R6_IK_HAND_Y: f32 = -0.9473;
 pub const IK_MOVE_TRANSLATE_STIFFNESS: f32 = 0.85;
 pub const IK_MOVE_ROTATE_STIFFNESS: f32 = 0.4;
 pub const IK_ROTATE_TRANSLATE_STIFFNESS: f32 = 0.4;

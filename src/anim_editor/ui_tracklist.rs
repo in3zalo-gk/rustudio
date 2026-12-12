@@ -302,19 +302,21 @@ pub fn show_mode_toolbar(
     x = cv_rect.max.x + if compact { 2.0 } else { 8.0 };
 
     // IK toggle
-    let ik_w = if compact { 20.0 } else { 28.0 };
-    let ik_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(ik_w, btn_h));
-    if draw_toolbar_pill(
-        ui,
-        ik_rect,
-        "IK",
-        state.ik.enabled || state.ik.show_tree,
-        theme,
-        "Toggle Inverse Kinematics Window",
-    ) {
-        action = TrackListAction::ToggleIk;
+    if super::ik::can_use_ik(&state.rig_cache).0 {
+        let ik_w = if compact { 20.0 } else { 28.0 };
+        let ik_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(ik_w, btn_h));
+        if draw_toolbar_pill(
+            ui,
+            ik_rect,
+            "IK",
+            state.ik.enabled || state.ik.show_tree,
+            theme,
+            "Toggle Inverse Kinematics Window",
+        ) {
+            action = TrackListAction::ToggleIk;
+        }
+        x = ik_rect.max.x + if compact { 2.0 } else { 4.0 };
     }
-    x = ik_rect.max.x + if compact { 2.0 } else { 4.0 };
 
     // Transform gizmo mode toggle (Move / Rotate, synced with Studio ribbon & R key)
     {
