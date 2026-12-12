@@ -815,7 +815,10 @@ fn blend_casters(
     let mut cutout: Vec<((usize, usize), u32, u32)> = Vec::new();
     for (i, (_, key, raw)) in blended.iter().enumerate() {
         let force_field = (raw.extra[0] as u32 & 7) == 6;
-        if raw.extra[3] == DECAL_TEX_MODE
+        // Reject before planning cascades. The vertex shader masks these
+        // too, but a nonempty run alone forces the sun atlas to refresh.
+        if raw.extra[1] as u32 & NO_SHADOW_BIT != 0
+            || raw.extra[3] == DECAL_TEX_MODE
             || force_field
             || raw.color[3] < rustudio_core::mech::SHADOW_CASTER_MIN_ALPHA
         {
@@ -1812,6 +1815,16 @@ mod cull_tests {
     }
 
     #[test]
+    fn sun_refreshes_once_after_last_dynamic_caster_leaves() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, _rs, _)) = setup() else { return };
+        let cascades = crate::sun_shadow::cascades(Vec3::ZERO, -Vec3::Z, [0.5; 2], Vec3::Y, 0.2);
+        r.sun.plan(&cascades, 5, true);
+        assert!(r.sun.plan(&cascades, 5, false).into_iter().all(|due| due));
+        assert!(!r.sun.plan(&cascades, 5, false).into_iter().any(|due| due));
+    }
+
+    #[test]
     fn pixel_probe_captures_passes_and_shader_fragments() {
         let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some((mut r, rs, block)) = setup() else {
@@ -2102,6 +2115,24 @@ mod caster_tests {
         off.extra[1] = NO_SHADOW_BIT as f32;
         assert!(!casts_same(&a, &off));
         assert!(!casts_same(&a, &HIDDEN));
+    }
+
+    #[test]
+    fn disabled_transparent_casters_do_not_schedule_sun_work_or_bridge_runs() {
+        let part = |shadow: bool, mode: f32| {
+            let mut raw = HIDDEN;
+            raw.color[3] = 0.75;
+            raw.extra = [3.0, if shadow { 0.0 } else { NO_SHADOW_BIT as f32 }, 0.0, mode];
+            (10.0, (0, 0), raw)
+        };
+        for mode in [0.0, CUTOUT_TEX_MODE] {
+            let off = part(false, mode);
+            let on = part(true, mode);
+            assert_eq!(blend_casters(&[off], 1), (vec![], vec![]));
+            let (plain, cutout) = blend_casters(&[on, off, on], 8);
+            let runs = if mode == CUTOUT_TEX_MODE { cutout } else { plain };
+            assert_eq!(runs, [((0, 0), 8, 9), ((0, 0), 10, 11)]);
+        }
     }
 
     #[test]

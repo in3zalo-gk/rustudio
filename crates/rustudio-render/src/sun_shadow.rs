@@ -349,6 +349,7 @@ pub struct SunShadows {
     v_pipe: wgpu::RenderPipeline,
     drawn: [Option<Drawn>; CASCADES],
     last_tiles: Option<[u32; CASCADES]>,
+    had_moving: bool,
     needs_clear: bool,
     frame: u64,
 }
@@ -546,6 +547,7 @@ impl SunShadows {
             v_pipe,
             drawn: [None; CASCADES],
             last_tiles: None,
+            had_moving: false,
             needs_clear: true,
             frame: 0,
         }
@@ -568,6 +570,12 @@ impl SunShadows {
             self.drawn = [None; CASCADES];
             self.needs_clear = true;
         }
+        // Refresh once when the last dynamic caster leaves. Otherwise its
+        // shadow would stay in the atlas until the camera or scene moves.
+        if self.had_moving && !moving {
+            self.drawn = [None; CASCADES];
+        }
+        self.had_moving = moving;
         self.frame += 1;
         let f = self.frame;
         std::array::from_fn(|i| {
