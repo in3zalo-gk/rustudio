@@ -3506,3 +3506,148 @@ fn clip_editor_plus_imports_animation_from_roblox_id_and_handles_errors_and_canc
         "SprintClip"
     );
 }
+
+#[test]
+fn clip_insert_samples_held_values_and_inherits_per_channel() {
+    use KeyInterpolationMode::{Constant, Cubic, Linear};
+    let (_, _, mut state) = make_populated_state();
+    ops::promote_to_curves(&mut state);
+    let head = vec!["Head".to_string()];
+    let y = vec!["Head".into(), "Position".into(), "Y".into()];
+    let z = vec!["Head".into(), "Position".into(), "Z".into()];
+    let anim = state.animation_data.as_mut().unwrap();
+    let track = anim.get_track_mut("Root", &y).unwrap();
+    let first = track.data.get_mut(&0).unwrap();
+    first.interpolation_mode = Some(Constant);
+    first.right_slope = Some(0.4);
+    track.data.get_mut(&2400).unwrap().interpolation_mode = Some(Cubic);
+    anim.get_track_mut("Root", &z)
+        .unwrap()
+        .data
+        .get_mut(&0)
+        .unwrap()
+        .interpolation_mode = Some(Linear);
+    let before = state.history.past.len();
+    let paths = [head, y.clone()];
+    assert!(ops::insert_keys(&mut state, "Root", &paths, 1200));
+    assert!(!ops::insert_keys(&mut state, "Root", &paths, 1200));
+    assert_eq!(state.history.past.len(), before + 1);
+    let anim = state.animation_data.as_ref().unwrap();
+    let key = anim.get_track("Root", &y).unwrap().data[&1200];
+    assert_eq!(key.value, KeyframeValue::Number(0.0));
+    assert_eq!(key.interpolation_mode, Some(Constant));
+    assert_eq!(key.right_slope, None);
+    assert_eq!(
+        anim.get_track("Root", &z).unwrap().data[&1200].interpolation_mode,
+        Some(Linear)
+    );
+    // Numeric fields, gizmos and pose tools write through value_changed.
+    for tick in [800, 800, 0] {
+        ops::value_changed(
+            &mut state,
+            "Root",
+            &y,
+            TrackType::Number,
+            tick,
+            KeyframeValue::Number(1.5),
+            false,
+        );
+    }
+    let leaf = state
+        .animation_data
+        .as_ref()
+        .unwrap()
+        .get_track("Root", &y)
+        .unwrap();
+    assert_eq!(leaf.data[&800].interpolation_mode, Some(Constant));
+    assert_eq!(leaf.data[&0].right_slope, Some(0.4));
+    assert_eq!(leaf.data[&2400].interpolation_mode, Some(Cubic));
+    assert!(history::undo(&mut state));
+    for path in [z, y] {
+        assert!(!state
+            .animation_data
+            .as_ref()
+            .unwrap()
+            .get_track("Root", &path)
+            .unwrap()
+            .data
+            .contains_key(&1200));
+    }
+}
+
+#[test]
+fn clip_insert_before_first_and_after_last_uses_boundary_settings() {
+    use super::model::{Keyframe, Track};
+    let mut curve = Track::new_curve(TrackType::Angle);
+    for (tick, mode) in [
+        (50, KeyInterpolationMode::Constant),
+        (100, KeyInterpolationMode::Linear),
+    ] {
+        let mut key = Keyframe::new_curve(KeyframeValue::Angle(tick as f32));
+        key.interpolation_mode = Some(mode);
+        curve.add_keyframe(tick, key);
+    }
+    super::curves::split_track(&mut curve, 25);
+    super::curves::split_track(&mut curve, 125);
+    assert_eq!(curve.data[&25], curve.data[&50]);
+    assert_eq!(curve.data[&125], curve.data[&100]);
+}
+
+#[test]
+fn clip_channel_reset_is_scoped_to_selected_axes_and_times() {
+    for kind in [TrackType::EulerAngles, TrackType::Quaternion] {
+        let (_, _, mut state) = make_populated_state();
+        state.settings.default_rotation_type = kind;
+        ops::promote_to_curves(&mut state);
+        let head = vec!["Head".to_owned()];
+        let eval = |state: &EditorState, t| {
+            super::curves::evaluate_cframe_track(
+                state
+                    .animation_data
+                    .as_ref()
+                    .unwrap()
+                    .get_track("Root", &head)
+                    .unwrap(),
+                t,
+            )
+            .unwrap()
+        };
+        let before = eval(&state, 2400);
+        let last = eval(&state, 4800);
+        selection::select_keyframe(&mut state, "Root", &head, 2400, false);
+        assert!(ops::reset_transforms(
+            &mut state,
+            ops::Reset::Rotation,
+            true
+        ));
+        approx_xform(
+            eval(&state, 2400),
+            Xform {
+                pos: before.pos,
+                ..ID_XF
+            },
+            1e-5,
+        );
+        approx_xform(eval(&state, 4800), last, 1e-5);
+        let y = vec!["Head".into(), "Position".into(), "Y".into()];
+        selection::select_keyframe(&mut state, "Root", &y, 4800, false);
+        assert!(!ops::reset_transforms(
+            &mut state,
+            ops::Reset::Rotation,
+            true
+        ));
+        assert!(ops::reset_transforms(
+            &mut state,
+            ops::Reset::Position,
+            true
+        ));
+        approx_xform(
+            eval(&state, 4800),
+            Xform {
+                pos: Vec3::new(0., 0., last.pos.z),
+                ..last
+            },
+            1e-5,
+        );
+    }
+}
