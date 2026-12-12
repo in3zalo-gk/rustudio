@@ -99,14 +99,22 @@ pub fn android_vulkan_blocklist_reason(info: &wgpu::AdapterInfo) -> Option<&'sta
     None
 }
 
-/// True when requesting `wgpu::Features::PIPELINE_CACHE` risks crashing the
-/// driver on launch (PowerVR Vulkan drivers, or any adapter whose previous
-/// launch crashed during pipeline-cache initialization).
-pub fn skip_pipeline_cache(info: &wgpu::AdapterInfo, _limits: &wgpu::Limits) -> bool {
+// The cache creation guard cannot catch a crash during later compilation or
+// serialization. Keep the low-limit Android exclusion from 0.10.4. Avoid
+// loading the whole cache into the smaller 32-bit address space as well.
+fn android_skip_pipeline_cache(pointer_bits: u32, sampled_textures: u32) -> bool {
+    pointer_bits == 32 || sampled_textures <= 16
+}
+
+/// Skip Vulkan pipeline caching on known fragile drivers and after a failed init.
+pub fn skip_pipeline_cache(info: &wgpu::AdapterInfo, limits: &wgpu::Limits) -> bool {
     if info.backend != wgpu::Backend::Vulkan {
         return false;
     }
-    is_powervr_gpu(&info.name) || crate::pipeline_cache::is_disabled_for(info)
+    is_powervr_gpu(&info.name)
+        || (cfg!(target_os = "android")
+            && android_skip_pipeline_cache(usize::BITS, limits.max_sampled_textures_per_shader_stage))
+        || crate::pipeline_cache::is_disabled_for(info)
 }
 
 const ANDROID_LOW_RAM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -1416,6 +1424,15 @@ mod tests {
             ..base
         };
         assert!(vk_desktop.use_depth_prepass());
+    }
+
+    #[test]
+    fn android_pipeline_cache_excludes_arm32_and_low_limit_drivers() {
+        assert!(android_skip_pipeline_cache(32, 128));
+        assert!(android_skip_pipeline_cache(32, 16));
+        assert!(android_skip_pipeline_cache(64, 16));
+        assert!(android_skip_pipeline_cache(64, 13));
+        assert!(!android_skip_pipeline_cache(64, 24));
     }
 
     #[test]
