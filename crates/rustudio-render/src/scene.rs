@@ -2478,21 +2478,20 @@ fn surfaces_of(inst: &Instance) -> u32 {
     let mut out = 0;
     for (i, key) in keys.iter().enumerate() {
         // Enum.SurfaceType: Smooth 0, Glue 1, Weld 2, Studs 3, Inlet 4, Universal 5.
-        let band = match inst.properties.get(key) {
-            Some(Variant::Enum(e)) => match e.to_u32() {
-                3 => 1,
-                1 | 2 => 2,
-                4 => 3,
-                5 => 4,
-                _ => 0,
-            },
-            Some(Variant::Int32(n)) => match *n {
-                3 => 1,
-                1 | 2 => 2,
-                4 => 3,
-                5 => 4,
-                _ => 0,
-            },
+        // Script-created Parts omit the constructor's Studs and Inlet.
+        // Insert Part writes explicit Smooth faces, which must win here.
+        let surface = enum_u32_ref(inst.properties.get(key)).or_else(|| {
+            if !matches!(i, 1 | 4) {
+                return None;
+            }
+            let default = doc::constructor_default(inst.class.as_str(), key.as_str())?;
+            enum_u32_ref(Some(&default))
+        });
+        let band = match surface {
+            Some(3) => 1,
+            Some(1 | 2) => 2,
+            Some(4) => 3,
+            Some(5) => 4,
             _ => 0,
         };
         out |= band << (3 * i);
@@ -3590,6 +3589,18 @@ fn studio_avatar_mesh(rel: &str) -> Option<String> {
 mod tests {
     use super::*;
     use rbx_dom_weak::InstanceBuilder;
+
+    #[test]
+    fn scripted_part_uses_constructor_surfaces_until_overridden() {
+        let mut doc = Document::new_place();
+        let root = doc.default_parent();
+        let part = doc.insert(root, InstanceBuilder::new("Part"));
+        assert_eq!(surfaces_of(doc.dom.get_by_ref(part).unwrap()), (1 << 3) | (3 << 12));
+        let smooth = doc.insert(root, InstanceBuilder::new("Part")
+            .with_property("TopSurface", rbx_dom_weak::types::Enum::from_u32(0))
+            .with_property("BottomSurface", rbx_dom_weak::types::Enum::from_u32(0)));
+        assert_eq!(surfaces_of(doc.dom.get_by_ref(smooth).unwrap()), 0);
+    }
 
     #[test]
     fn viewport_scene_handles_a_frame_removed_since_gui_draw() {
