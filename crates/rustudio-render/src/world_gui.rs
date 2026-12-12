@@ -766,6 +766,19 @@ fn fx_local(l: Light, p: vec3<f32>) -> vec3<f32> {
 fn fx_scene(p: vec3<f32>, g: vec2<f32>) -> vec3<f32> {
     var c = tone.amb.rgb + tone.outdoor.rgb * g.x + tone.env.rgb * g.x;
     let n = u32(tone.amb.w);
+    // Soft bakes every local light into this filtered volume. Sample it at
+    // the strip row or particle's lighting point, including unshadowed lights.
+    // The analytic approximation below misses the voxel falloff at the edge
+    // of a light and cannot distinguish two nearby samples at equal distance.
+    // Realistic may have no local volume, even with a valid sun grid.
+    if (n > 0u && tone.sun.x < 0.5 && tone.grid.w > 0.0) {
+        let q = (p / FX_VOXEL - tone.grid.xyz).xzy / vec3<f32>(textureDimensions(local_grid));
+        if (all(abs(q - vec3<f32>(0.5)) < vec3<f32>(FX_GRID_BORDER))) {
+            let lm = textureSampleLevel(local_grid, sun_sampler, q, 0.0);
+            let local = lm.rgb * (lm.a * 120.0);
+            return min(c + local, vec3<f32>(FX_LIGHT_CAP)) + tone.lamp.rgb * g.y;
+        }
+    }
     var unshadowed = vec3<f32>(0.0);
     var shadowed = vec3<f32>(0.0);
     for (var i = 0u; i < n; i++) {
