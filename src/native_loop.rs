@@ -15,6 +15,36 @@ use winit::window::WindowId;
 
 use crate::app::RustudioApp;
 
+// A native driver fault can terminate the process before wgpu returns an
+// error to the normal Vulkan -> GLES fallback. Remember an unfinished launch
+// in the 32-bit app's cache, scoped to this version. If GLES also fails, give
+// Vulkan another chance. A normal Vulkan startup leaves no marker.
+#[cfg(any(test, all(target_os = "android", target_pointer_width = "32")))]
+struct GraphicsStartup {
+    path: std::path::PathBuf,
+    gles: bool,
+}
+
+#[cfg(any(test, all(target_os = "android", target_pointer_width = "32")))]
+impl GraphicsStartup {
+    fn begin(path: std::path::PathBuf) -> Self {
+        let previous = std::fs::read_to_string(&path).unwrap_or_default();
+        let gles = matches!(previous.as_str(), "starting-vulkan" | "gles-ok");
+        let state = if gles { "starting-gles" } else { "starting-vulkan" };
+        let _ = std::fs::write(&path, state);
+        log::info!(target: "rustudio::gpu", "Android ARM32 startup: {state} (previous: {previous})");
+        Self { path, gles }
+    }
+
+    fn first_redraw(self) {
+        if self.gles {
+            let _ = std::fs::write(self.path, "gles-ok");
+        } else {
+            let _ = std::fs::remove_file(self.path);
+        }
+    }
+}
+
 // Both eframe and the deadline callback access the app on the event-loop thread.
 struct SharedApp(Rc<RefCell<RustudioApp>>);
 
@@ -71,6 +101,24 @@ pub fn run(
         && options.wgpu_options.surface.present_mode == eframe::egui_wgpu::wgpu::PresentMode::Mailbox;
     let app_handle = RefCell::new(None);
     let initialized = Cell::new(false);
+    #[cfg(all(target_os = "android", target_pointer_width = "32"))]
+    let graphics_startup = {
+        use eframe::egui_wgpu::{wgpu::Backends, WgpuSetup};
+        match &mut options.wgpu_options.wgpu_setup {
+            WgpuSetup::CreateNew(setup)
+                if setup.instance_descriptor.backends == Backends::VULKAN && Backends::from_env().is_none() =>
+            {
+                let startup = GraphicsStartup::begin(rustudio_core::paths::cache().join(
+                    concat!("graphics-arm32-", env!("CARGO_PKG_VERSION"), ".state"),
+                ));
+                if startup.gles {
+                    setup.instance_descriptor.backends = Backends::GL;
+                }
+                Some(startup)
+            }
+            _ => None,
+        }
+    };
     let eframe = eframe::create_native(
         name,
         options,
@@ -85,6 +133,8 @@ pub fn run(
     );
     event_loop.run_app(&mut NativeLoop {
         eframe,
+        #[cfg(all(target_os = "android", target_pointer_width = "32"))]
+        graphics_startup,
         app_handle: &app_handle,
         root_window: None,
         wheel_received: None,
@@ -110,6 +160,8 @@ pub fn run(
 
 struct NativeLoop<'a> {
     eframe: EframeWinitApplication<'a>,
+    #[cfg(all(target_os = "android", target_pointer_width = "32"))]
+    graphics_startup: Option<GraphicsStartup>,
     app_handle: &'a RefCell<Option<Weak<RefCell<RustudioApp>>>>,
     root_window: Option<WindowId>,
     wheel_received: Option<Instant>,
@@ -331,6 +383,14 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
         }
         let _redraw = rustudio_core::bench::scope(if redraw { "native_redraw" } else { "loop_window_event" });
         self.eframe.window_event(event_loop, id, event);
+        #[cfg(all(target_os = "android", target_pointer_width = "32"))]
+        if root && redraw && self.graphics_startup.is_some() && !event_loop.exiting()
+            && self.app_handle.borrow().as_ref().and_then(Weak::upgrade).is_some()
+        {
+            if let Some(startup) = self.graphics_startup.take() {
+                startup.first_redraw();
+            }
+        }
         if idle_wheel && !event_loop.exiting() {
             self.eframe.window_event(event_loop, id, WindowEvent::RedrawRequested);
         }
@@ -534,6 +594,27 @@ fn with_plugin_deadline(flow: ControlFlow, deadline: Instant) -> ControlFlow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arm32_recovers_from_interrupted_graphics_startup() {
+        let path = std::env::temp_dir().join(format!("rustudio-arm32-{}.state", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let launch = || GraphicsStartup::begin(path.clone());
+        let normal = launch();
+        assert!(!normal.gles);
+        normal.first_redraw();
+        assert!(!path.exists());
+
+        assert!(!launch().gles); // Terminated before the first redraw.
+        let retry = launch();
+        assert!(retry.gles);
+        retry.first_redraw();
+        assert!(launch().gles); // Keep working GLES until it too is interrupted.
+        let retry = launch();
+        assert!(!retry.gles);
+        retry.first_redraw();
+        assert!(!path.exists());
+    }
 
     #[test]
     fn wayland_skips_software_timer_when_fps_cap_matches_refresh() {
