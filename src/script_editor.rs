@@ -5539,6 +5539,7 @@ impl Editor {
                 let dom_diags: Vec<web_dom::DomDiag> = all_diags
                     .iter()
                     .map(|d| web_dom::DomDiag {
+                        message: d.message.clone(),
                         line: d.line.max(1),
                         severity: if d.severity == runtime::DiagSeverity::Error {
                             "error"
@@ -5574,7 +5575,7 @@ impl Editor {
                     theme: script_theme,
                     diags: dom_diags,
                     ac_open: b.autocomplete.open && !dom_ac_items.is_empty(),
-                    ac_selected: b.autocomplete.selected,
+                    ac_selected: b.autocomplete.selected.min(dom_ac_items.len().saturating_sub(1)),
                     ac_items: dom_ac_items,
                     goto_line: goto,
                     scroll_top_line: dom_scroll_top_line,
