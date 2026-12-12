@@ -25,7 +25,7 @@ use crate::anim_editor::constants::{PROP_POSITION, PROP_ROTATION, PROP_X, PROP_Y
 use crate::anim_editor::model::{KeyframeValue, TrackType};
 use crate::anim_editor::rig_viz;
 use crate::anim_editor::state::{
-    ActiveDialog, EditorState, PivotMode, PlayState, RigCache, RigJointKind, ToolMode,
+    EditorState, PivotMode, PlayState, RigCache, RigJointKind, ToolMode,
 };
 use crate::viewport::{gizmo_color, gizmo_size, gizmo_thickness};
 
@@ -806,52 +806,8 @@ pub fn handle_viewport_interaction(
         state.sync_selected_track_instances();
     }
 
-    // Handle Animation Editor viewport hotkeys (Space, R, Ctrl+L, Ctrl+Z/Y) when hovering 3D viewport.
-    if has_active_clip
-        && resp.hovered()
-        && !ctx.egui_wants_keyboard_input()
-        && matches!(state.active_dialog, ActiveDialog::None)
-    {
-        ctx.input_mut(|i| {
-            let ctrl = i.modifiers.ctrl || i.modifiers.command;
-            let shift = i.modifiers.shift;
-            if !ctrl && i.consume_key(egui::Modifiers::NONE, egui::Key::Space) {
-                if state.playback.play_state == PlayState::Pause {
-                    let end_tick = state
-                        .animation_data
-                        .as_ref()
-                        .map(|a| a.metadata.end_tick)
-                        .unwrap_or(0);
-                    if end_tick > 0 {
-                        if state.playback.playhead >= end_tick {
-                            state.playback.playhead = 0;
-                        }
-                        state.playback.set_play_state(PlayState::Play);
-                    }
-                } else {
-                    state.playback.set_play_state(PlayState::Pause);
-                }
-            }
-            if !ctrl && i.consume_key(egui::Modifiers::NONE, egui::Key::R) {
-                state.viewport_dragger.tool = match state.viewport_dragger.tool {
-                    ToolMode::Rotate => ToolMode::Move,
-                    ToolMode::Move => ToolMode::Rotate,
-                };
-            }
-            if ctrl && i.consume_key(egui::Modifiers::COMMAND, egui::Key::L) {
-                state.viewport_dragger.world_space = !state.viewport_dragger.world_space;
-            }
-            if ctrl && shift && i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z) {
-                crate::anim_editor::history::redo(state);
-                action.pose_changed = true;
-            } else if ctrl && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z) {
-                crate::anim_editor::history::undo(state);
-                action.pose_changed = true;
-            } else if ctrl && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y) {
-                crate::anim_editor::history::redo(state);
-                action.pose_changed = true;
-            }
-        });
+    if has_active_clip && resp.hovered() && resp.sense.interactive() {
+        action.pose_changed = super::shortcuts::handle(ctx, state, false);
     }
 
     let mut active_drag: Option<ActiveGizmoDrag> = ctx.data_mut(|d| d.get_temp(drag_session_id()));

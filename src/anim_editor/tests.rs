@@ -567,19 +567,7 @@ fn keyboard_shortcuts_play_undo_redo_tool_and_space_toggle() {
     // First frame to register layout
     let _ = run_panel_frame(&ctx, default_raw_input(), &mut state, false, 1.0 / 60.0);
 
-    let key_input = |key: Key, modifiers: Modifiers| -> RawInput {
-        let mut raw = default_raw_input();
-        raw.events.push(Event::PointerMoved(Pos2::new(600.0, 200.0)));
-        raw.events.push(Event::ModifiersChanged(modifiers));
-        raw.events.push(Event::Key {
-            key,
-            physical_key: Some(key),
-            pressed: true,
-            repeat: false,
-            modifiers,
-        });
-        raw
-    };
+    let key_input = clip_key;
 
     // Space: Pause -> Play -> Pause
     assert_eq!(state.playback.play_state, PlayState::Pause);
@@ -3507,6 +3495,23 @@ fn clip_editor_plus_imports_animation_from_roblox_id_and_handles_errors_and_canc
     );
 }
 
+fn clip_key(key: Key, modifiers: Modifiers) -> RawInput {
+    let mut input = default_raw_input();
+    input
+        .events
+        .push(Event::PointerMoved(Pos2::new(600., 200.)));
+    for pressed in [true, false] {
+        input.events.push(Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
+        });
+    }
+    input
+}
+
 #[test]
 fn clip_insert_samples_held_values_and_inherits_per_channel() {
     use KeyInterpolationMode::{Constant, Cubic, Linear};
@@ -3576,6 +3581,42 @@ fn clip_insert_samples_held_values_and_inherits_per_channel() {
 }
 
 #[test]
+fn clip_held_joint_keeps_constant_on_first_key_of_unused_axis() {
+    let (_, _, mut state) = make_populated_state();
+    ops::promote_to_curves(&mut state);
+    let head = vec!["Head".into()];
+    let x = vec!["Head".into(), "Position".into(), "X".into()];
+    let anim = state.animation_data.as_mut().unwrap();
+    assert!(anim.get_track("Root", &x).unwrap().data.is_empty());
+    let track = anim.get_track_mut("Root", &head).unwrap();
+    track.traverse_leaves_mut(&mut head.clone(), &mut |_, leaf| {
+        for key in leaf.data.values_mut() {
+            key.interpolation_mode = Some(KeyInterpolationMode::Constant);
+        }
+    });
+    state.selected_tracks = vec![head.clone()];
+    state.playback.playhead = 800;
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(clip_key(Key::K, Modifiers::NONE), |ui| {
+        super::shortcuts::virtual_input(&ctx);
+        assert!(super::shortcuts::panel(ui, Rect::NOTHING, &mut state));
+    });
+    output.textures_delta.clear();
+    let track = state
+        .animation_data
+        .as_ref()
+        .unwrap()
+        .get_track("Root", &head)
+        .unwrap();
+    let info = super::ui_dopesheet::collect_track_components_info(track, 0, 2400);
+    assert!(info[&800].complete);
+    assert_eq!(
+        info[&800].interpolation_mode,
+        Some(KeyInterpolationMode::Constant)
+    );
+}
+
+#[test]
 fn clip_insert_before_first_and_after_last_uses_boundary_settings() {
     use super::model::{Keyframe, Track};
     let mut curve = Track::new_curve(TrackType::Angle);
@@ -3591,6 +3632,72 @@ fn clip_insert_before_first_and_after_last_uses_boundary_settings() {
     super::curves::split_track(&mut curve, 125);
     assert_eq!(curve.data[&25], curve.data[&50]);
     assert_eq!(curve.data[&125], curve.data[&100]);
+}
+
+#[test]
+fn clip_pose_resets_are_independent_and_inherit_pose_easing() {
+    use super::model::{EasingDirection, EasingStyle};
+    let (_, _, mut state) = make_populated_state();
+    let head = vec!["Head".to_string()];
+    let key = state
+        .animation_data
+        .as_mut()
+        .unwrap()
+        .get_track_mut("Root", &head)
+        .unwrap()
+        .data
+        .get_mut(&2400)
+        .unwrap();
+    key.easing_style = Some(EasingStyle::Constant);
+    key.easing_direction = Some(EasingDirection::Out);
+    let initial = key.value.as_cframe().unwrap();
+    state.selected_tracks = vec![head.clone(), vec!["LowerTorso".into()]];
+    state.playback.playhead = 3200;
+    selection::select_keyframe(&mut state, "Root", &head, 4800, false);
+    let ctx = egui::Context::default();
+    for (key, mods, expected) in [
+        (
+            Key::R,
+            Modifiers::ALT,
+            Xform {
+                pos: initial.pos,
+                ..ID_XF
+            },
+        ),
+        (
+            Key::G,
+            Modifiers::ALT,
+            Xform {
+                rot: initial.rot,
+                ..ID_XF
+            },
+        ),
+        (Key::R, Modifiers::ALT | Modifiers::SHIFT, ID_XF),
+    ] {
+        let mut output = ctx.run_ui(clip_key(key, mods), |_| {
+            assert!(super::shortcuts::handle(&ctx, &mut state, false));
+            assert!(!super::shortcuts::handle(&ctx, &mut state, true));
+        });
+        output.textures_delta.clear();
+        let anim = state.animation_data.as_ref().unwrap();
+        let track = anim.get_track("Root", &head).unwrap();
+        let inserted = track.data[&3200];
+        approx_xform(inserted.value.as_cframe().unwrap(), expected, 1e-5);
+        assert_eq!(inserted.easing_style, Some(EasingStyle::Constant));
+        assert_eq!(inserted.easing_direction, Some(EasingDirection::Out));
+        assert_eq!(state.viewport_dragger.tool, ToolMode::Rotate);
+        assert!(history::undo(&mut state));
+        for path in &state.selected_tracks {
+            assert!(!state
+                .animation_data
+                .as_ref()
+                .unwrap()
+                .get_track("Root", path)
+                .unwrap()
+                .data
+                .contains_key(&3200));
+        }
+    }
 }
 
 #[test]
@@ -3650,4 +3757,132 @@ fn clip_channel_reset_is_scoped_to_selected_axes_and_times() {
             1e-5,
         );
     }
+}
+
+#[test]
+fn clip_shortcuts_use_exact_modifiers_and_respect_input_ownership() {
+    let (_, _, mut state) = make_populated_state();
+    let ctx = egui::Context::default();
+    let press = |s: &mut EditorState, k, m| run_panel_frame(&ctx, clip_key(k, m), s, false, 0.).0;
+    let _ = run_panel_frame(&ctx, default_raw_input(), &mut state, false, 0.);
+    let head = vec!["Head".to_owned()];
+    selection::select_keyframe(&mut state, "Root", &head, 2400, false);
+    let initial = state.history.past.len();
+    press(&mut state, Key::R, Modifiers::SHIFT);
+    press(&mut state, Key::R, Modifiers::ALT | Modifiers::CTRL);
+    state.read_only = true;
+    press(&mut state, Key::R, Modifiers::ALT);
+    press(&mut state, Key::H, Modifiers::NONE);
+    state.read_only = false;
+    state.active_dialog = ActiveDialog::PromoteToCurves;
+    press(&mut state, Key::G, Modifiers::ALT);
+    state.active_dialog = ActiveDialog::None;
+    let mut output = ctx.run_ui(clip_key(Key::G, Modifiers::ALT), |ui| {
+        ui.text_edit_singleline(&mut String::new()).request_focus();
+        assert!(!super::shortcuts::handle(&ctx, &mut state, true));
+    });
+    output.textures_delta.clear();
+    assert_eq!(state.history.past.len(), initial);
+    assert_eq!(state.viewport_dragger.tool, ToolMode::Rotate);
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(clip_key(Key::R, Modifiers::ALT), |_| {
+        assert!(super::shortcuts::handle(&ctx, &mut state, true));
+    });
+    output.textures_delta.clear();
+    assert_eq!(state.history.past.len(), initial + 1);
+    let pose = state
+        .animation_data
+        .as_ref()
+        .unwrap()
+        .get_track("Root", &head)
+        .unwrap()
+        .data[&2400]
+        .value
+        .as_cframe()
+        .unwrap();
+    approx_xform(
+        pose,
+        Xform {
+            pos: Vec3::Y * 0.25,
+            ..ID_XF
+        },
+        1e-5,
+    );
+}
+
+#[test]
+fn clip_transport_and_interpolation_shortcuts() {
+    let (_, _, mut state) = make_populated_state();
+    let ctx = egui::Context::default();
+    let press = |s: &mut EditorState, k, m| {
+        run_panel_frame(&ctx, clip_key(k, m), s, false, 0.);
+    };
+    let _ = run_panel_frame(&ctx, default_raw_input(), &mut state, false, 0.);
+    press(&mut state, Key::Space, Modifiers::SHIFT);
+    assert_eq!(state.playback.play_state, PlayState::Reverse);
+    assert_eq!(state.playback.playhead, 4800);
+    press(&mut state, Key::Space, Modifiers::SHIFT);
+    assert_eq!(state.playback.play_state, PlayState::Pause);
+    let looping = state.animation_data.as_ref().unwrap().metadata.looping;
+    press(&mut state, Key::P, Modifiers::SHIFT);
+    assert_ne!(
+        state.animation_data.as_ref().unwrap().metadata.looping,
+        looping
+    );
+    ops::promote_to_curves(&mut state);
+    press(&mut state, Key::K, Modifiers::SHIFT);
+    let path = vec!["Head".into(), "Position".into(), "Y".into()];
+    for (key, mode) in [
+        (Key::H, KeyInterpolationMode::Constant),
+        (Key::L, KeyInterpolationMode::Linear),
+        (Key::B, KeyInterpolationMode::Cubic),
+    ] {
+        press(&mut state, key, Modifiers::NONE);
+        let track = state
+            .animation_data
+            .as_ref()
+            .unwrap()
+            .get_track("Root", &path)
+            .unwrap();
+        assert_eq!(track.data[&4800].interpolation_mode, Some(mode));
+    }
+    press(&mut state, Key::L, Modifiers::COMMAND | Modifiers::MAC_CMD);
+    assert!(state.viewport_dragger.world_space);
+}
+
+#[test]
+fn clip_key_shortcut_can_start_a_track_and_ignores_repeats() {
+    let (_, _, mut state) = make_populated_state();
+    ops::promote_to_curves(&mut state);
+    let hand = vec!["LeftHand".to_owned()];
+    state.selected_tracks = vec![hand.clone()];
+    state.playback.playhead = 800;
+    let ctx = egui::Context::default();
+    let mut input = clip_key(Key::K, Modifiers::NONE);
+    input.events.pop(); // Hold K while the playhead moves.
+    let mut output = ctx.run_ui(input.clone(), |_| {
+        assert!(super::shortcuts::handle(&ctx, &mut state, false));
+    });
+    output.textures_delta.clear();
+    state.playback.playhead = 1600;
+    let mut output = ctx.run_ui(input, |_| {
+        assert!(!super::shortcuts::handle(&ctx, &mut state, false));
+    });
+    output.textures_delta.clear();
+    let track = state
+        .animation_data
+        .as_ref()
+        .unwrap()
+        .get_track("Root", &hand)
+        .unwrap();
+    track.traverse_leaves(&mut hand.clone(), &mut |_, leaf| {
+        assert_eq!(leaf.keyframes, [0, 800]);
+    });
+    assert!(history::undo(&mut state));
+    assert!(state
+        .animation_data
+        .as_ref()
+        .unwrap()
+        .get_track("Root", &hand)
+        .is_none());
 }

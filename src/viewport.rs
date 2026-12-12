@@ -2944,8 +2944,13 @@ impl Editor {
 
         // Modular native plugins that own viewport picking/draggers (such as
         // the Animation Editor) get the left button before normal Studio tools.
+        // Alt normally bypasses plugin picking. Let a keyboard-only pose
+        // reset reach the rig without changing Alt-click selection.
         let native_plugin_dragging = !in_game
-            && !alt
+            && (!alt || (resp.hovered()
+                && !ctx.input(|i| i.pointer.any_down())
+                && crate::anim_editor::shortcuts::reset_pressed(&ctx)
+                && self.anim_editor_active()))
             && !modal_pick
             && self.native_plugins_viewport_ui(&ctx, &painter, rect, &plugin_resp);
         let native_plugin_blocked = native_plugin_dragging || (!in_game && !alt && plugin_owns_viewport);
