@@ -605,7 +605,12 @@ function ACP.GetAnimationClipAsync(self, id)
     end
     if ok and model then
         local c = if model:IsA("AnimationClip") then model else model:FindFirstChildWhichIsA("AnimationClip", true)
-        if c then c.Parent = nil; return c end
+        if c then
+            c.Parent = nil
+            if c ~= model then model:Destroy() end
+            return c
+        end
+        model:Destroy()
     end
     error(fail, 0)
 end
@@ -634,7 +639,22 @@ function ACP.GetAnimationsAsync(self, user)
     end)
 end
 ACP.GetAnimations = ACP.GetAnimationsAsync
-local KSP = { GetAnimationsAsync = ACP.GetAnimationsAsync, GetAnimations = ACP.GetAnimationsAsync }
+local KSP = {
+    GetAnimationsAsync = ACP.GetAnimationsAsync,
+    GetAnimations = ACP.GetAnimationsAsync,
+    GetKeyframeSequenceAsync = ACP.GetAnimationClipAsync,
+    GetKeyframeSequence = ACP.GetAnimationClipAsync,
+    GetKeyframeSequenceById = function(self, assetId, _useCache)
+        if assetId == nil then error("Argument 1 missing or nil", 0) end
+        local n = if type(assetId) == "number" then assetId
+            elseif type(assetId) == "string" then tonumber(assetId)
+            else nil
+        if not n or n ~= n then
+            error("Unable to cast " .. cast_name(assetId) .. " to int64", 0)
+        end
+        return ACP.GetAnimationClipAsync(self, "rbxassetid://" .. tostring(math.floor(n)))
+    end,
+}
 ------------------------------------------------------------- Animator
 local ANIM = {}
 -- The track for an AnimationId among the tracks this Animator has played
@@ -1175,8 +1195,11 @@ end
 
 -- Yielding members go straight into __rs_lua_methods (anim.rs LUA_METHODS),
 -- dispatched here by class.
-local YIELDING = { "PlayEmote", "PlayEmoteAndGetAnimTrackById", "PlayEmoteAsync", "ApplyAvatarRulesAsync", "GetAnimationClipAsync",
-    "GetAnimations", "GetAnimationsAsync" }
+local YIELDING = {
+    "PlayEmote", "PlayEmoteAndGetAnimTrackById", "PlayEmoteAsync", "ApplyAvatarRulesAsync",
+    "GetAnimationClipAsync", "GetKeyframeSequenceAsync", "GetKeyframeSequence", "GetKeyframeSequenceById",
+    "GetAnimations", "GetAnimationsAsync",
+}
 for _, name in YIELDING do
     local prev = __rs_lua_methods[name]
     __rs_lua_methods[name] = function(self, ...)

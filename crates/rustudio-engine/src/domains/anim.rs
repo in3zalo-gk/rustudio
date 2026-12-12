@@ -217,6 +217,9 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("PlayEmoteAsync", "Humanoid"),
     ("ApplyAvatarRulesAsync", "Humanoid"),
     ("GetAnimationClipAsync", "AnimationClipProvider"),
+    ("GetKeyframeSequenceAsync", "KeyframeSequenceProvider"),
+    ("GetKeyframeSequence", "KeyframeSequenceProvider"),
+    ("GetKeyframeSequenceById", "KeyframeSequenceProvider"),
     ("GetAnimations", "AnimationClipProvider"),
     ("GetAnimationsAsync", "AnimationClipProvider"),
     ("GetAnimations", "KeyframeSequenceProvider"),
@@ -2993,5 +2996,160 @@ print("anim-pass")
         let parsed = rustudio_core::mesh::parse(&after_bytes).expect("shown mesh parses");
         let max_x = parsed.positions.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
         assert!((max_x - 2.0).abs() < 0.05, "live cage edit should stretch vertex to x=2.0, got max_x={max_x}");
+    }
+
+    #[test]
+    fn keyframe_sequence_provider_loads_real_clip_not_empty_stub() {
+        use rustudio_core::assets::AssetRef;
+
+        // Build and binary-encode a real KeyframeSequence with 2 keyframes & poses.
+        let mut src = Document::new_place();
+        let root = src.dom.root_ref();
+        let kfs_ref = src.dom.insert(
+            root,
+            InstanceBuilder::new("KeyframeSequence")
+                .with_name("Runni")
+                .with_property("Loop", rbx_dom_weak::types::Variant::Bool(true))
+                .with_property("Priority", rbx_dom_weak::types::Variant::Enum(rbx_dom_weak::types::Enum::from_u32(2)))
+                .with_child(
+                    InstanceBuilder::new("Keyframe")
+                        .with_name("Start")
+                        .with_property("Time", rbx_dom_weak::types::Variant::Float32(0.0))
+                        .with_child(
+                            InstanceBuilder::new("Pose")
+                                .with_name("RightUpperArm")
+                                .with_property("Weight", rbx_dom_weak::types::Variant::Float32(1.0))
+                                .with_property(
+                                    "CFrame",
+                                    rbx_dom_weak::types::Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                                        rbx_dom_weak::types::Vector3::new(0.0, 1.5, 0.0),
+                                        rbx_dom_weak::types::Matrix3::identity(),
+                                    )),
+                                ),
+                        ),
+                )
+                .with_child(
+                    InstanceBuilder::new("Keyframe")
+                        .with_name("Peak")
+                        .with_property("Time", rbx_dom_weak::types::Variant::Float32(0.5))
+                        .with_child(
+                            InstanceBuilder::new("Pose")
+                                .with_name("RightUpperArm")
+                                .with_property("Weight", rbx_dom_weak::types::Variant::Float32(1.0))
+                                .with_property(
+                                    "CFrame",
+                                    rbx_dom_weak::types::Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                                        rbx_dom_weak::types::Vector3::new(0.0, 3.0, 0.0),
+                                        rbx_dom_weak::types::Matrix3::identity(),
+                                    )),
+                                ),
+                        ),
+                ),
+        );
+        let bytes = src.encode(&[kfs_ref], false).expect("encode kfs");
+
+        const TEST_ASSET_ID: u64 = 9_876_543_210_987;
+        let cache_file = rustudio_core::assets::cache_path(AssetRef {
+            id: TEST_ASSET_ID,
+            version: None,
+        });
+        if let Some(parent) = cache_file.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&cache_file, &bytes).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(cache_file);
+
+        // 1. Game script: GetKeyframeSequenceAsync loads real clip (and registered clip);
+        //    deprecated PluginSecurity methods are blocked.
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let s = d.dom.insert(
+            ws,
+            InstanceBuilder::new("Script").with_property(
+                "Source",
+                format!(
+                    r#"
+local KSP = game:GetService("KeyframeSequenceProvider")
+
+-- Real asset load
+local clip = KSP:GetKeyframeSequenceAsync("rbxassetid://{TEST_ASSET_ID}")
+assert(clip:IsA("KeyframeSequence"), "expected KeyframeSequence, got " .. clip.ClassName)
+assert(clip.Parent == nil, "returned clip should be parentless")
+assert(clip.Name == "Runni", "name=" .. clip.Name)
+assert(clip.Loop == true, "Loop=" .. tostring(clip.Loop))
+assert(clip.Priority == Enum.AnimationPriority.Action, "Priority=" .. tostring(clip.Priority))
+local kfs = clip:GetKeyframes()
+assert(#kfs == 2, "expected 2 keyframes, got " .. #kfs)
+table.sort(kfs, function(a, b) return a.Time < b.Time end)
+assert(kfs[2].Name == "Peak" and math.abs(kfs[2].Time - 0.5) < 1e-4, "kf2=" .. kfs[2].Name .. "@" .. kfs[2].Time)
+local poses = kfs[2]:GetPoses()
+assert(#poses == 1 and poses[1].Name == "RightUpperArm", "poses=" .. #poses)
+assert(math.abs(poses[1].CFrame.Position.Y - 3.0) < 1e-4, "pose Y=" .. tostring(poses[1].CFrame.Position.Y))
+
+-- Registered clip round-trip
+local regId = KSP:RegisterKeyframeSequence(clip)
+local regClip = KSP:GetKeyframeSequenceAsync(regId)
+assert(regClip == clip, "registered clip must be returned as-is")
+
+-- Invalid id errors rather than returning an empty KeyframeSequence
+local okBad = pcall(function() return KSP:GetKeyframeSequenceAsync("not-a-valid-id") end)
+assert(not okBad, "invalid id must error")
+
+-- PluginSecurity blocks GetKeyframeSequence / GetKeyframeSequenceById in game scripts
+local okLegacy1 = pcall(function() return KSP:GetKeyframeSequence("rbxassetid://{TEST_ASSET_ID}") end)
+local okLegacy2 = pcall(function() return KSP:GetKeyframeSequenceById({TEST_ASSET_ID}, false) end)
+assert(not okLegacy1 and not okLegacy2, "PluginSecurity methods must be rejected in game scripts")
+
+print("ksp-game-pass")
+"#
+                ),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        for _ in 0..20 {
+            rt.step(1.0 / 60.0);
+        }
+        let output = rt.leave().output;
+        assert!(
+            output.iter().any(|(_, m)| m.starts_with("ksp-game-pass")),
+            "game script test failed: {output:?}"
+        );
+
+        // 2. Plugin security: GetKeyframeSequence and GetKeyframeSequenceById load the real clip.
+        let d2 = Document::new_place();
+        let rt2 = Runtime::new().unwrap();
+        rt2.enter(World::new(d2, RunMode::Edit));
+        rt2.bind_globals().unwrap();
+        let plugin_code = format!(
+            r#"
+local KSP = game:GetService("KeyframeSequenceProvider")
+local c1 = KSP:GetKeyframeSequence("rbxassetid://{TEST_ASSET_ID}")
+assert(c1:IsA("KeyframeSequence") and #c1:GetKeyframes() == 2, "GetKeyframeSequence failed")
+local c2 = KSP:GetKeyframeSequenceById({TEST_ASSET_ID}, false)
+assert(c2:IsA("KeyframeSequence") and #c2:GetKeyframes() == 2, "GetKeyframeSequenceById failed")
+print("ksp-plugin-pass")
+"#
+        );
+        let chunk = rt2.lua.load(&plugin_code).set_name("=ksp_plugin").into_function().unwrap();
+        let th = rt2.lua.create_thread(chunk).unwrap();
+        crate::runtime::security::set(&th, crate::runtime::security::PLUGIN_IDENT);
+        let _ = th.resume::<mlua::MultiValue>(());
+        for _ in 0..20 {
+            rt2.step(1.0 / 60.0);
+        }
+        let output2 = rt2.leave().output;
+        assert!(
+            output2.iter().any(|(_, m)| m.starts_with("ksp-plugin-pass")),
+            "plugin security test failed: {output2:?}"
+        );
     }
 }

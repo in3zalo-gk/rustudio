@@ -473,7 +473,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("PreloadAsync", "ContentProvider"),
     ("RegisterKeyframeSequence", "KeyframeSequenceProvider"),
     ("RegisterActiveKeyframeSequence", "KeyframeSequenceProvider"),
-    ("GetKeyframeSequenceAsync", "KeyframeSequenceProvider"),
     ("LoadAsset", "InsertService"),
     ("CreateMeshPartAsync", "AssetService"),
     ("CreateMeshPartAsync", "InsertService"),
@@ -11446,24 +11445,6 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 .ok_or_else(|| rt_err(format!("{name}: KeyframeSequence expected")))?;
             let id = format!("rbxtemp://{}", sound_key_of(seq));
             one(Value::String(lua.create_string(id)?))
-        }
-        "GetKeyframeSequenceAsync" => {
-            let v = arg(args, 1);
-            let id_str = match &v {
-                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
-                Value::String(s) => s.to_str()?.to_string(),
-                other => {
-                    return Err(rt_err(format!(
-                        "Unable to cast {} to ContentId",
-                        cast_type_name(other)
-                    )));
-                }
-            };
-            if let Ok(validator) = lua.globals().get::<mlua::Function>("__rs_validate_anim_id") {
-                validator.call::<Value>((id_str.as_str(), false))?;
-            }
-            let r = create_any(lua, "KeyframeSequence")?;
-            one(inst_value(lua, r)?)
         }
         "CreateMeshPartAsync" => {
             // A MeshPart showing the mesh, sized to the mesh's own bounds.
